@@ -1,0 +1,20 @@
+Package: com.stefanncm.rewind17
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Maintainer: stefanncm
+Installed-Size: 660
+Depends: firmware (>= 15.0), dpkg, apt
+Filename: debs/com.stefanncm.rewind17_1.0.0_iphoneos-arm64e.deb
+Size: 128384
+MD5sum: 0c86583c366aa57d9dd389753925bfb9
+SHA1: 512b7c9dddaf888a7905ef4abe09f1cf0797df1a
+SHA256: 54b3d31b395cbfff2b45d04a1cc5100eefae4950c5cae48b44445d63328614fb
+Section: Utilities
+Homepage: https://github.com/stefanncm/Rewind17
+Description: Back up your tweaks with their dependencies, .deb files, preferences and Sileo sources into one dated zip, and restore them later (even offline).
+Author: stefanncm
+Depiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.html
+Icon: https://stefanncm.github.io/Rewind17/icon.png
+Name: Rewind17
+Sileodepiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.json
+
