@@ -130,53 +130,6 @@ static int mkdirs(const char *path, mode_t mode) {
     return 0;
 }
 
-// Resolves a jbroot-relative path the way a roothide tool sees it: symlinks in its folders are
-// followed, and absolute link targets point inside jbroot. With followLast the last part is
-// followed too. Writes the full jbroot path to out. Returns 0 on success.
-static int jb_resolve(const char *rel, int followLast, char *out, size_t len) {
-    char cur[PATH_MAX] = "", rest[PATH_MAX];
-    snprintf(rest, sizeof(rest), "%s", rel);
-    char *p = rest;
-    int hops = 0;
-    while (*p) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        char *slash = strchr(p, '/');
-        size_t n = slash ? (size_t)(slash - p) : strlen(p);
-        if (n > NAME_MAX) return -1;
-        char comp[NAME_MAX + 1];
-        memcpy(comp, p, n);
-        comp[n] = 0;
-        p += n;
-        int last = strspn(p, "/") == strlen(p);
-        if (!strcmp(comp, ".")) continue;
-        if (!strcmp(comp, "..")) { char *s = strrchr(cur, '/'); if (s) *s = 0; continue; }
-        char next[PATH_MAX], full[PATH_MAX];
-        snprintf(next, sizeof(next), "%s/%s", cur, comp);
-        jb(full, sizeof(full), next);
-        struct stat st;
-        if ((!last || followLast) && lstat(full, &st) == 0 && S_ISLNK(st.st_mode)) {
-            if (++hops > 32) return -1;
-            char target[PATH_MAX], again[PATH_MAX];
-            ssize_t k = readlink(full, target, sizeof(target) - 1);
-            if (k < 0) return -1;
-            target[k] = 0;
-            const char *t = target;
-            // links into the jailbreak root written with the real jbroot path
-            if (gRoot[0] && strncmp(t, gRoot, strlen(gRoot)) == 0) t += strlen(gRoot);
-            if (t[0] == '/') snprintf(again, sizeof(again), "%s%s", t, p);
-            else snprintf(again, sizeof(again), "%s/%s%s", cur, t, p);
-            snprintf(rest, sizeof(rest), "%s", again);
-            p = rest;
-            cur[0] = 0;
-            continue;
-        }
-        snprintf(cur, sizeof(cur), "%s", next);
-    }
-    jb(out, len, cur[0] ? cur : "/");
-    return 0;
-}
-
 static int cmd_repack(const char *pkg, const char *outdir) {
     if (!valid_pkg(pkg) || !valid_work_dir(outdir)) { fprintf(stderr, "bad arguments\n"); return 2; }
     char list[PATH_MAX], rel[PATH_MAX];
@@ -204,21 +157,30 @@ static int cmd_repack(const char *pkg, const char *outdir) {
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (line[0] != '/' || !strcmp(line, "/.") || strstr(line, "/../")) continue;
-        char src[PATH_MAX], dst[PATH_MAX], followed[PATH_MAX];
-        if (jb_resolve(line, 0, src, sizeof(src)) != 0) { missing++; continue; }
+        // dpkg on roothide wrote each file at jbroot + path and the kernel followed any links on the way,
+        // so reading jbroot + path finds exactly what was installed
+        char src[PATH_MAX], dst[PATH_MAX];
+        jb(src, sizeof(src), line);
         snprintf(dst, sizeof(dst), "%s%s", stage, line);
         struct stat st, target;
-        if (lstat(src, &st) != 0) { fprintf(stderr, "not found: %s\n", line); missing++; continue; }
+        if (lstat(src, &st) != 0) {
+            if (missing < 8) fprintf(stderr, "missing %s (%s)\n", line, strerror(errno));
+            missing++;
+            continue;
+        }
         // a symlink to a folder (e.g. MobileSubstrate/DynamicLibraries -> TweakInject on roothide)
         // is packed as a real folder, like in the original package
-        int dirLink = S_ISLNK(st.st_mode) && jb_resolve(line, 1, followed, sizeof(followed)) == 0 &&
-                      stat(followed, &target) == 0 && S_ISDIR(target.st_mode);
+        int dirLink = S_ISLNK(st.st_mode) && stat(src, &target) == 0 && S_ISDIR(target.st_mode);
         // parent may not be listed (it belongs to another package): create it
         char parent[PATH_MAX];
         snprintf(parent, sizeof(parent), "%s", dst);
         char *slash = strrchr(parent, '/');
         if (slash) { *slash = 0; mkdirs(parent, 0755); }
-        if (!inside(stage, dst)) { fprintf(stderr, "skipped %s (outside the work folder)\n", line); continue; }
+        if (!inside(stage, dst)) {
+            if (missing < 8) fprintf(stderr, "missing %s (would land outside the work folder)\n", line);
+            missing++;
+            continue;
+        }
         if (S_ISDIR(st.st_mode) || dirLink) {
             mkdir(dst, 0755);
             chmod(dst, (dirLink ? target.st_mode : st.st_mode) & 07777);
@@ -228,19 +190,19 @@ static int cmd_repack(const char *pkg, const char *outdir) {
         if (S_ISLNK(st.st_mode)) {
             char link[PATH_MAX];
             ssize_t n = readlink(src, link, sizeof(link) - 1);
-            if (n < 0) { missing++; continue; }
+            if (n < 0) { if (missing < 8) fprintf(stderr, "missing %s (readlink: %s)\n", line, strerror(errno)); missing++; continue; }
             link[n] = 0;
             unlink(dst);
             if (symlink(link, dst) == 0) lchown(dst, st.st_uid, st.st_gid);
         } else if (S_ISREG(st.st_mode)) {
             if (copy_file(src, dst, st.st_mode & 07777, st.st_uid, st.st_gid) != 0) {
-                fprintf(stderr, "couldn't copy %s: %s\n", line, strerror(errno));
+                if (missing < 8) fprintf(stderr, "missing %s (copy: %s)\n", line, strerror(errno));
                 missing++;
             }
         }
     }
     fclose(f);
-    if (missing) printf("%s: %d listed file(s) couldn't be read and were left out\n", pkg, missing);
+    if (missing) printf("INCOMPLETE %d: %d listed file(s) couldn't be packed%s\n", missing, missing, missing > 8 ? " (first 8 shown)" : "");
 
     // control files prepared by the app
     mkdir(debian, 0755);

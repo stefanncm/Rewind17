@@ -489,7 +489,10 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         NSDictionary *e = _packages[ip.row];
         RWPackage *have = _installed[e[@"id"]];
         c.textLabel.text = e[@"name"] ?: e[@"id"];
-        NSString *how = have ? [NSString stringWithFormat:@"installed (%@)", have.version] : (e[@"deb"] ? @"offline .deb" : @"from sources");
+        NSString *how = have ? [NSString stringWithFormat:@"installed (%@)", have.version]
+                      : !e[@"deb"] ? @"from sources"
+                      : [e[@"debMissingFiles"] intValue] > 0 ? [NSString stringWithFormat:@"offline .deb, %d files missing", [e[@"debMissingFiles"] intValue]]
+                      : @"offline .deb";
         c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", e[@"version"] ?: @"", how, [e[@"selected"] boolValue] ? @"" : @" • dependency"];
         if (have) { c.textLabel.textColor = UIColor.secondaryLabelColor; }
         else { c.selectionStyle = UITableViewCellSelectionStyleDefault; }

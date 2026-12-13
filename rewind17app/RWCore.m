@@ -474,7 +474,7 @@ static NSString *RWControlFrom(RWPackage *p) {
     log([NSString stringWithFormat:@"Backing up %lu package(s)…", (unsigned long)ids.count]);
     NSMutableArray *entries = [NSMutableArray array];
     NSString *infoDir = [self jb:@"/var/lib/dpkg/info"];
-    int cached = 0, repacked = 0, failed = 0;
+    int cached = 0, repacked = 0, failed = 0, incomplete = 0;
     NSArray *debIndex = includeDebs ? [self debIndex] : @[];
     if (includeDebs) {
         [fm createDirectoryAtPath:debsDir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -507,16 +507,25 @@ static NSString *RWControlFrom(RWPackage *p) {
                 NSMutableArray *out = [NSMutableArray array];
                 int rc = [self runHelper:@[@"repack", ident, debsDir] log:^(NSString *line) { [out addObject:line]; }];
                 [fm removeItemAtPath:ctrl error:nil];
+                int missingFiles = 0;
+                NSMutableArray *details = [NSMutableArray array];
+                for (NSString *l in out) {
+                    if ([l hasPrefix:@"INCOMPLETE "]) { missingFiles = [[l substringFromIndex:11] intValue]; continue; }
+                    if ([l hasPrefix:@"dpkg-deb: building package"]) continue;
+                    [details addObject:l];
+                }
                 if (rc == 0 && [fm fileExistsAtPath:dest]) {
                     entry[@"deb"] = [@"debs/" stringByAppendingString:dest.lastPathComponent];
                     entry[@"debSource"] = @"repack";
+                    if (missingFiles) { entry[@"debMissingFiles"] = @(missingFiles); incomplete++; }
                     repacked++;
-                    log([NSString stringWithFormat:@"• %@ %@: rebuilt .deb", p.name, p.version]);
-                    for (NSString *l in out) log([@"    " stringByAppendingString:l]);
+                    log(missingFiles ? [NSString stringWithFormat:@"• %@ %@: rebuilt .deb, INCOMPLETE (%d files missing)", p.name, p.version, missingFiles]
+                                     : [NSString stringWithFormat:@"• %@ %@: rebuilt .deb", p.name, p.version]);
+                    for (NSString *l in details) log([@"    " stringByAppendingString:l]);
                 } else {
                     failed++;
                     log([NSString stringWithFormat:@"• %@ %@: couldn't rebuild the .deb (%d), it will be reinstalled from your sources", p.name, p.version, rc]);
-                    for (NSString *l in out) log([@"    " stringByAppendingString:l]);
+                    for (NSString *l in details) log([@"    " stringByAppendingString:l]);
                 }
             }
         } else {
@@ -524,7 +533,7 @@ static NSString *RWControlFrom(RWPackage *p) {
         }
         [entries addObject:entry];
     }
-    if (includeDebs) log([NSString stringWithFormat:@"Debs: %d from cache, %d rebuilt, %d without a deb.", cached, repacked, failed]);
+    if (includeDebs) log([NSString stringWithFormat:@"Debs: %d from cache, %d rebuilt (%d incomplete), %d without a deb.", cached, repacked, incomplete, failed]);
 
     // 2. preferences
     NSMutableArray *prefEntries = [NSMutableArray array];
