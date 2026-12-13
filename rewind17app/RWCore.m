@@ -414,24 +414,41 @@ static NSString *RWControlFrom(RWPackage *p) {
     return [[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
 }
 
-+ (nullable NSString *)cachedDebFor:(RWPackage *)p {
-    NSString *version = [p.version stringByReplacingOccurrencesOfString:@":" withString:@"%3a"];
-    NSString *prefix = [NSString stringWithFormat:@"%@_%@_", p.identifier, version];
-    NSString *prefixPlain = [NSString stringWithFormat:@"%@_%@_", p.identifier, p.version];
+// Every .deb lying around in cache / download folders (apt, Sileo, DebHoarder and similar).
++ (NSArray<NSString *> *)debIndex {
     NSArray *dirs = @[[self jb:@"/var/cache/apt/archives"],
                       [self jb:@"/var/mobile/Library/Caches/org.coolstar.SileoStore"],
                       @"/var/mobile/Library/Caches/org.coolstar.SileoStore",
-                      [self jb:@"/var/mobile/Library/Application Support/Sileo"]];
+                      [self jb:@"/var/mobile/Library/Application Support/Sileo"],
+                      [self jb:@"/var/mobile/Documents"],
+                      @"/var/mobile/Documents"];
     NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
     for (NSString *dir in dirs) {
         NSDirectoryEnumerator *e = [fm enumeratorAtPath:dir];
         NSString *rel;
         while ((rel = [e nextObject])) {
-            if (e.level > 4) { [e skipDescendants]; continue; }
-            NSString *name = rel.lastPathComponent;
-            if (![name.pathExtension isEqualToString:@"deb"]) continue;
-            if ([name hasPrefix:prefix] || [name hasPrefix:prefixPlain]) return [dir stringByAppendingPathComponent:rel];
+            if ([rel isEqualToString:@"Rewind17"] || e.level > 4) { [e skipDescendants]; continue; }
+            if (![rel.pathExtension.lowercaseString isEqualToString:@"deb"]) continue;
+            NSString *full = [dir stringByAppendingPathComponent:rel];
+            NSString *real = full.stringByResolvingSymlinksInPath;
+            if ([seen containsObject:real]) continue;
+            [seen addObject:real];
+            [out addObject:full];
         }
+    }
+    return out;
+}
+
++ (nullable NSString *)cachedDebFor:(RWPackage *)p index:(NSArray<NSString *> *)index {
+    NSString *encoded = [p.version stringByReplacingOccurrencesOfString:@":" withString:@"%3a"];
+    NSArray *prefixes = @[[NSString stringWithFormat:@"%@_%@_", p.identifier, encoded],
+                          [NSString stringWithFormat:@"%@_%@_", p.identifier, p.version],
+                          [NSString stringWithFormat:@"%@_%@.deb", p.identifier, p.version]];
+    for (NSString *path in index) {
+        NSString *name = path.lastPathComponent;
+        for (NSString *pre in prefixes) if ([name hasPrefix:pre]) return path;
     }
     return nil;
 }
@@ -458,7 +475,11 @@ static NSString *RWControlFrom(RWPackage *p) {
     NSMutableArray *entries = [NSMutableArray array];
     NSString *infoDir = [self jb:@"/var/lib/dpkg/info"];
     int cached = 0, repacked = 0, failed = 0;
-    if (includeDebs) [fm createDirectoryAtPath:debsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray *debIndex = includeDebs ? [self debIndex] : @[];
+    if (includeDebs) {
+        [fm createDirectoryAtPath:debsDir withIntermediateDirectories:YES attributes:nil error:nil];
+        log([NSString stringWithFormat:@"Found %lu .deb file(s) in cache and download folders.", (unsigned long)debIndex.count]);
+    }
     for (NSString *ident in ids) {
         RWPackage *p = installed[ident];
         if (!p) { log([NSString stringWithFormat:@"• %@ is no longer installed, skipped", ident]); continue; }
@@ -469,7 +490,7 @@ static NSString *RWControlFrom(RWPackage *p) {
                                          @"selected": @([selected containsObject:ident]), @"depends": flatDeps } mutableCopy];
         if (includeDebs && !p.isBase) {
             NSString *dest = [debsDir stringByAppendingPathComponent:[ident stringByAppendingPathExtension:@"deb"]];
-            NSString *cache = [self cachedDebFor:p];
+            NSString *cache = [self cachedDebFor:p index:debIndex];
             if (cache && [fm copyItemAtPath:cache toPath:dest error:nil]) {
                 entry[@"deb"] = [@"debs/" stringByAppendingString:dest.lastPathComponent];
                 entry[@"debSource"] = @"cache";

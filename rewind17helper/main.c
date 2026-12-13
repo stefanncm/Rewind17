@@ -32,9 +32,29 @@ extern char **environ;
 #define MOBILE_GID 501
 
 static char gRoot[1024] = "";   // jbroot, from our own path
+static int gRootHide = 0;       // roothide: bootstrap tools see "/" as jbroot
 static char *gEnv[8];
 
 static void jb(char *out, size_t len, const char *path) { snprintf(out, len, "%s%s", gRoot, path); }
+
+// A real-filesystem path as dpkg/apt from the bootstrap must be given it.
+// On roothide those tools treat "/" as jbroot, and reach the real root through jbroot/rootfs.
+static char *tool_path(const char *real) {
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof(buf), "%s%s", gRootHide ? "/rootfs" : "", real);
+    return strdup(buf);
+}
+
+// Is path (or the folder it would be created in) inside root, after resolving symlinks?
+static int inside(const char *root, const char *path) {
+    char parent[PATH_MAX], realParent[PATH_MAX], realRoot[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *s = strrchr(parent, '/');
+    if (s) *s = 0;
+    if (!realpath(root, realRoot) || !realpath(parent, realParent)) return 0;
+    size_t n = strlen(realRoot);
+    return strncmp(realParent, realRoot, n) == 0 && (realParent[n] == 0 || realParent[n] == '/');
+}
 
 static int run(const char *path, char *const argv[]) {
     if (access(path, X_OK) != 0) { fprintf(stderr, "missing %s\n", path); return -1; }
@@ -99,10 +119,6 @@ static int copy_file(const char *from, const char *to, mode_t mode, uid_t uid, g
 static int rm_cb(const char *p, const struct stat *sb, int flag, struct FTW *ftw) { return remove(p); }
 static void rm_rf(const char *p) { nftw(p, rm_cb, 32, FTW_DEPTH | FTW_PHYS); }
 
-static int chown_cb(const char *p, const struct stat *sb, int flag, struct FTW *ftw) {
-    lchown(p, MOBILE_UID, MOBILE_GID);
-    return 0;
-}
 
 // ---------- repack ----------
 static int mkdirs(const char *path, mode_t mode) {
@@ -111,6 +127,53 @@ static int mkdirs(const char *path, mode_t mode) {
     for (char *p = tmp + 1; *p; p++)
         if (*p == '/') { *p = 0; if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1; *p = '/'; }
     if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+// Resolves a jbroot-relative path the way a roothide tool sees it: symlinks in its folders are
+// followed, and absolute link targets point inside jbroot. With followLast the last part is
+// followed too. Writes the full jbroot path to out. Returns 0 on success.
+static int jb_resolve(const char *rel, int followLast, char *out, size_t len) {
+    char cur[PATH_MAX] = "", rest[PATH_MAX];
+    snprintf(rest, sizeof(rest), "%s", rel);
+    char *p = rest;
+    int hops = 0;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char *slash = strchr(p, '/');
+        size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        if (n > NAME_MAX) return -1;
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, n);
+        comp[n] = 0;
+        p += n;
+        int last = strspn(p, "/") == strlen(p);
+        if (!strcmp(comp, ".")) continue;
+        if (!strcmp(comp, "..")) { char *s = strrchr(cur, '/'); if (s) *s = 0; continue; }
+        char next[PATH_MAX], full[PATH_MAX];
+        snprintf(next, sizeof(next), "%s/%s", cur, comp);
+        jb(full, sizeof(full), next);
+        struct stat st;
+        if ((!last || followLast) && lstat(full, &st) == 0 && S_ISLNK(st.st_mode)) {
+            if (++hops > 32) return -1;
+            char target[PATH_MAX], again[PATH_MAX];
+            ssize_t k = readlink(full, target, sizeof(target) - 1);
+            if (k < 0) return -1;
+            target[k] = 0;
+            const char *t = target;
+            // links into the jailbreak root written with the real jbroot path
+            if (gRoot[0] && strncmp(t, gRoot, strlen(gRoot)) == 0) t += strlen(gRoot);
+            if (t[0] == '/') snprintf(again, sizeof(again), "%s%s", t, p);
+            else snprintf(again, sizeof(again), "%s/%s%s", cur, t, p);
+            snprintf(rest, sizeof(rest), "%s", again);
+            p = rest;
+            cur[0] = 0;
+            continue;
+        }
+        snprintf(cur, sizeof(cur), "%s", next);
+    }
+    jb(out, len, cur[0] ? cur : "/");
     return 0;
 }
 
@@ -141,35 +204,43 @@ static int cmd_repack(const char *pkg, const char *outdir) {
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (line[0] != '/' || !strcmp(line, "/.") || strstr(line, "/../")) continue;
-        char src[PATH_MAX], dst[PATH_MAX];
-        jb(src, sizeof(src), line);
+        char src[PATH_MAX], dst[PATH_MAX], followed[PATH_MAX];
+        if (jb_resolve(line, 0, src, sizeof(src)) != 0) { missing++; continue; }
         snprintf(dst, sizeof(dst), "%s%s", stage, line);
-        struct stat st;
-        if (lstat(src, &st) != 0) { missing++; continue; }
-        if (S_ISDIR(st.st_mode)) {
-            mkdirs(dst, 0755);
-            chmod(dst, st.st_mode & 07777);
-            lchown(dst, st.st_uid, st.st_gid);
-        } else if (S_ISLNK(st.st_mode)) {
-            char target[PATH_MAX];
-            ssize_t n = readlink(src, target, sizeof(target) - 1);
+        struct stat st, target;
+        if (lstat(src, &st) != 0) { fprintf(stderr, "not found: %s\n", line); missing++; continue; }
+        // a symlink to a folder (e.g. MobileSubstrate/DynamicLibraries -> TweakInject on roothide)
+        // is packed as a real folder, like in the original package
+        int dirLink = S_ISLNK(st.st_mode) && jb_resolve(line, 1, followed, sizeof(followed)) == 0 &&
+                      stat(followed, &target) == 0 && S_ISDIR(target.st_mode);
+        // parent may not be listed (it belongs to another package): create it
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof(parent), "%s", dst);
+        char *slash = strrchr(parent, '/');
+        if (slash) { *slash = 0; mkdirs(parent, 0755); }
+        if (!inside(stage, dst)) { fprintf(stderr, "skipped %s (outside the work folder)\n", line); continue; }
+        if (S_ISDIR(st.st_mode) || dirLink) {
+            mkdir(dst, 0755);
+            chmod(dst, (dirLink ? target.st_mode : st.st_mode) & 07777);
+            chown(dst, dirLink ? target.st_uid : st.st_uid, dirLink ? target.st_gid : st.st_gid);
+            continue;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            char link[PATH_MAX];
+            ssize_t n = readlink(src, link, sizeof(link) - 1);
             if (n < 0) { missing++; continue; }
-            target[n] = 0;
+            link[n] = 0;
             unlink(dst);
-            if (symlink(target, dst) == 0) lchown(dst, st.st_uid, st.st_gid);
+            if (symlink(link, dst) == 0) lchown(dst, st.st_uid, st.st_gid);
         } else if (S_ISREG(st.st_mode)) {
             if (copy_file(src, dst, st.st_mode & 07777, st.st_uid, st.st_gid) != 0) {
-                // parent may not be listed (it is in another package): create it
-                char parent[PATH_MAX];
-                snprintf(parent, sizeof(parent), "%s", dst);
-                char *s = strrchr(parent, '/');
-                if (s) { *s = 0; mkdirs(parent, 0755); }
-                if (copy_file(src, dst, st.st_mode & 07777, st.st_uid, st.st_gid) != 0) { missing++; continue; }
+                fprintf(stderr, "couldn't copy %s: %s\n", line, strerror(errno));
+                missing++;
             }
         }
     }
     fclose(f);
-    if (missing) printf("%s: %d listed file(s) are no longer on disk and were left out\n", pkg, missing);
+    if (missing) printf("%s: %d listed file(s) couldn't be read and were left out\n", pkg, missing);
 
     // control files prepared by the app
     mkdir(debian, 0755);
@@ -191,7 +262,7 @@ static int cmd_repack(const char *pkg, const char *outdir) {
     char dpkgdeb[PATH_MAX];
     jb(dpkgdeb, sizeof(dpkgdeb), "/usr/bin/dpkg-deb");
     unlink(out);
-    char *argv[] = { dpkgdeb, "-Zgzip", "-b", stage, out, NULL };
+    char *argv[] = { dpkgdeb, "-Zgzip", "-b", tool_path(stage), tool_path(out), NULL };
     int rc = run(dpkgdeb, argv);
     rm_rf(stage);
     rm_rf(ctrl);
@@ -231,7 +302,7 @@ static int cmd_install(const char *workdir) {
                 fprintf(stderr, "skipping %s (not in the backup)\n", line); continue;
             }
         } else if (!valid_pkg(line)) { fprintf(stderr, "skipping bad name %s\n", line); continue; }
-        argv[n++] = strdup(line);
+        argv[n++] = line[0] == '/' ? tool_path(line) : strdup(line);
         items++;
     }
     fclose(f);
@@ -337,6 +408,7 @@ int main(int argc, char *argv[]) {
     if (_NSGetExecutablePath(self, &len) != 0) return 4;
     char *cut = strstr(self, "/usr/libexec/rewind17helper");
     if (cut) { size_t n = (size_t)(cut - self); memcpy(gRoot, self, n); gRoot[n] = 0; }
+    gRootHide = strstr(gRoot, "/.jbroot-") != NULL;
 
     static char pathEnv[8192];
     snprintf(pathEnv, sizeof(pathEnv),

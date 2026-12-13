@@ -1,6 +1,6 @@
 Package: com.stefanncm.rewind17
 Name: Rewind17
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64e
 Description: Back up your tweaks with their dependencies, .deb files, preferences and Sileo sources into one dated zip, and restore them later (even offline).
 Maintainer: stefanncm
