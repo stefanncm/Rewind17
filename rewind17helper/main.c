@@ -65,6 +65,27 @@ static int run(const char *path, char *const argv[]) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+// Like run(), but kills the process after `seconds` (returns -2 then).
+static int run_timeout(const char *path, char *const argv[], int seconds) {
+    if (access(path, X_OK) != 0) { fprintf(stderr, "missing %s\n", path); return -1; }
+    pid_t pid;
+    if (posix_spawn(&pid, path, NULL, NULL, argv, gEnv) != 0) return -1;
+    int st = 0;
+    for (int waited = 0; ; waited++) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (r < 0 && errno != EINTR) return -1;
+        if (waited >= seconds * 4) {
+            kill(pid, SIGTERM);
+            sleep(2);
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+            return -2;
+        }
+        usleep(250000);
+    }
+}
+
 static int valid_pkg(const char *s) {
     if (!s[0] || strlen(s) > 200 || !isalnum((unsigned char)s[0])) return 0;
     for (const char *p = s; *p; p++)
@@ -93,14 +114,17 @@ static int ends_with(const char *s, const char *suffix) {
     return a >= b && strcmp(s + a - b, suffix) == 0;
 }
 
+static char gCopyErr[256] = "";   // why the last copy_file failed
+
 static int copy_file(const char *from, const char *to, mode_t mode, uid_t uid, gid_t gid) {
+    gCopyErr[0] = 0;
     int in = open(from, O_RDONLY | O_NOFOLLOW);
-    if (in < 0) return -1;
+    if (in < 0) { snprintf(gCopyErr, sizeof(gCopyErr), "open source: %s", strerror(errno)); return -1; }
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s.rw17tmp", to);
     unlink(tmp);
     int out = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (out < 0) { close(in); return -1; }
+    if (out < 0) { snprintf(gCopyErr, sizeof(gCopyErr), "create: %s", strerror(errno)); close(in); return -1; }
     char buf[65536];
     ssize_t n;
     int rc = 0;
@@ -111,7 +135,8 @@ static int copy_file(const char *from, const char *to, mode_t mode, uid_t uid, g
     fchown(out, uid, gid);
     fchmod(out, mode);
     if (close(out) != 0) rc = -1;
-    if (rc == 0 && rename(tmp, to) != 0) rc = -1;
+    if (rc != 0 && !gCopyErr[0]) snprintf(gCopyErr, sizeof(gCopyErr), "write: %s", strerror(errno));
+    if (rc == 0 && rename(tmp, to) != 0) { snprintf(gCopyErr, sizeof(gCopyErr), "replace: %s", strerror(errno)); rc = -1; }
     if (rc != 0) unlink(tmp);
     return rc;
 }
@@ -247,6 +272,10 @@ static int cmd_install(const char *workdir) {
     char *base[] = { aptget, "-y",
         "-o", "Acquire::AllowInsecureRepositories=true",
         "-o", "APT::Get::AllowUnauthenticated=true",
+        "-o", "Acquire::Languages=none",
+        "-o", "Acquire::http::Timeout=20",
+        "-o", "Acquire::https::Timeout=20",
+        "-o", "Acquire::Retries=1",
         "-o", "Dpkg::Options::=--force-confdef",
         "-o", "Dpkg::Options::=--force-confold",
         "--allow-downgrades", "install" };
@@ -255,7 +284,7 @@ static int cmd_install(const char *workdir) {
     for (; n < nb; n++) argv[n] = base[n];
 
     char line[PATH_MAX];
-    size_t wl = strlen(workdir), items = 0;
+    size_t wl = strlen(workdir), items = 0, fromSources = 0;
     while (fgets(line, sizeof(line), f) && n < cap) {
         line[strcspn(line, "\r\n")] = 0;
         if (!line[0]) continue;
@@ -266,17 +295,31 @@ static int cmd_install(const char *workdir) {
         } else if (!valid_pkg(line)) { fprintf(stderr, "skipping bad name %s\n", line); continue; }
         argv[n++] = line[0] == '/' ? tool_path(line) : strdup(line);
         items++;
+        if (line[0] != '/') fromSources++;
     }
     fclose(f);
     argv[n] = NULL;
     if (!items) { printf("Nothing to install.\n"); return 0; }
 
-    printf("== apt-get update ==\n"); fflush(stdout);
-    char *upd[] = { aptget, "-o", "Acquire::AllowInsecureRepositories=true", "update", NULL };
-    int u = run(aptget, upd);
-    if (u != 0) printf("apt-get update finished with code %d (continuing; offline debs still install)\n", u);
+    // refreshing every source is only needed when something has to be downloaded
+    if (fromSources) {
+        printf("== Refreshing sources (%zu package(s) come from them; up to 5 minutes) ==\n", fromSources); fflush(stdout);
+        char *upd[] = { aptget, "-qq",
+            "-o", "Acquire::AllowInsecureRepositories=true",
+            "-o", "Acquire::Languages=none",
+            "-o", "Acquire::http::Timeout=20",
+            "-o", "Acquire::https::Timeout=20",
+            "-o", "Acquire::Retries=1",
+            "update", NULL };
+        int u = run_timeout(aptget, upd, 300);
+        if (u == -2) printf("Refreshing took too long and was stopped; using the source lists you already had.\n");
+        else if (u != 0) printf("Some sources couldn't be refreshed (code %d); continuing.\n", u);
+        else printf("Sources refreshed.\n");
+    } else {
+        printf("Everything comes from the backup's .deb files, so sources aren't refreshed.\n");
+    }
 
-    printf("== apt-get install (%zu items) ==\n", items); fflush(stdout);
+    printf("== Installing %zu package(s) ==\n", items); fflush(stdout);
     int rc = run(aptget, argv);
     if (rc != 0) {
         printf("apt-get install failed with code %d; trying dpkg --configure -a\n", rc); fflush(stdout);
@@ -289,6 +332,38 @@ static int cmd_install(const char *workdir) {
 }
 
 // ---------- sources / prefs ----------
+// A path as the bootstrap's tools must be given it: inside jbroot without the jbroot prefix
+// (roothide), anything else through /rootfs.
+static char *tool_dest(const char *real) {
+    size_t n = strlen(gRoot);
+    if (gRootHide && n && strncmp(real, gRoot, n) == 0) return strdup(real + n);
+    return tool_path(real);
+}
+
+// Fallback when writing directly is refused: let the jailbreak's own cp/chown/chmod do it.
+static int copy_with_tools(const char *from, const char *to, mode_t mode, uid_t uid, gid_t gid) {
+    char cp[PATH_MAX], chownp[PATH_MAX], chmodp[PATH_MAX], owner[32], modes[16];
+    jb(cp, sizeof(cp), "/bin/cp");
+    if (access(cp, X_OK) != 0) jb(cp, sizeof(cp), "/usr/bin/cp");
+    jb(chownp, sizeof(chownp), "/usr/sbin/chown");
+    if (access(chownp, X_OK) != 0) jb(chownp, sizeof(chownp), "/usr/bin/chown");
+    jb(chmodp, sizeof(chmodp), "/bin/chmod");
+    if (access(chmodp, X_OK) != 0) jb(chmodp, sizeof(chmodp), "/usr/bin/chmod");
+    char *src = tool_path(from), *dst = tool_dest(to);
+    char *a1[] = { cp, "-f", src, dst, NULL };
+    int rc = run(cp, a1);
+    if (rc == 0) {
+        snprintf(owner, sizeof(owner), "%d:%d", (int)uid, (int)gid);
+        snprintf(modes, sizeof(modes), "%o", (unsigned)mode);
+        char *a2[] = { chownp, owner, dst, NULL };
+        char *a3[] = { chmodp, modes, dst, NULL };
+        run(chownp, a2);
+        run(chmodp, a3);
+    }
+    free(src); free(dst);
+    return rc;
+}
+
 static int copy_matching(const char *srcdir, const char *dstdir, const char *ext1, const char *ext2,
                          mode_t mode, uid_t uid, gid_t gid, int skipApple) {
     DIR *d = opendir(srcdir);
@@ -305,8 +380,11 @@ static int copy_matching(const char *srcdir, const char *dstdir, const char *ext
         snprintf(to, sizeof(to), "%s/%s", dstdir, e->d_name);
         struct stat st;
         if (lstat(from, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        if (copy_file(from, to, mode, uid, gid) == 0) { printf("restored %s\n", e->d_name); copied++; }
-        else { fprintf(stderr, "failed %s: %s\n", e->d_name, strerror(errno)); failed++; }
+        if (copy_file(from, to, mode, uid, gid) == 0) { printf("restored %s\n", e->d_name); copied++; continue; }
+        char why[256];
+        snprintf(why, sizeof(why), "%s", gCopyErr);
+        if (copy_with_tools(from, to, mode, uid, gid) == 0) { printf("restored %s\n", e->d_name); copied++; }
+        else { fprintf(stderr, "failed %s (%s; cp also failed)\n", e->d_name, why); failed++; }
     }
     closedir(d);
     printf("%d file(s) copied\n", copied);
