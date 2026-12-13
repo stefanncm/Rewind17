@@ -58,3 +58,23 @@ Icon: https://stefanncm.github.io/Rewind17/icon.png
 Name: Rewind17
 Sileodepiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.json
 
+Package: com.stefanncm.rewind17
+Version: 1.0.3
+Architecture: iphoneos-arm64e
+Maintainer: stefanncm
+Installed-Size: 660
+Depends: firmware (>= 15.0), dpkg, apt
+Filename: debs/com.stefanncm.rewind17_1.0.3_iphoneos-arm64e.deb
+Size: 130978
+MD5sum: 64b2d283baf89915e7893ddc1126a415
+SHA1: efae8bc01bfdaecf5c947a4205528c18983c0493
+SHA256: d8f8cd281da9a7ed5e50e9bdb2d85d32a326ad4b14679968e0e63d03fb76e7d1
+Section: Utilities
+Homepage: https://github.com/stefanncm/Rewind17
+Description: Back up your tweaks with their dependencies, .deb files, preferences and Sileo sources into one dated zip, and restore them later (even offline).
+Author: stefanncm
+Depiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.html
+Icon: https://stefanncm.github.io/Rewind17/icon.png
+Name: Rewind17
+Sileodepiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.json
+
