@@ -1,0 +1,731 @@
+// Rewind17 screens: home (backups list), package picker, backup options, restore, progress log.
+#import "RWUI.h"
+#import "RWCore.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+#pragma mark - Small helpers
+
+static void RWAlert(UIViewController *vc, NSString *title, NSString *msg) {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+
+static void RWShare(UIViewController *vc, NSString *path, UIView *source) {
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    share.popoverPresentationController.sourceView = source ?: vc.view;
+    if (!source) share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(vc.view.bounds), CGRectGetMidY(vc.view.bounds), 1, 1);
+    [vc presentViewController:share animated:YES completion:nil];
+}
+
+static NSUserDefaults *RWDefaults(void) {
+    static NSUserDefaults *d;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        d = [[NSUserDefaults alloc] initWithSuiteName:RW_DOMAIN];
+        [d registerDefaults:@{ @"includeDebs": @YES, @"includePrefs": @YES, @"includeSources": @YES }];
+    });
+    return d;
+}
+
+static void RWAskUserspaceReboot(UIViewController *vc, NSString *title, NSString *msg) {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Later" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Userspace Reboot" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        [RWCore userspaceRebootWithCompletion:^(int code) {
+            RWAlert(vc, @"Userspace Reboot Failed",
+                    [NSString stringWithFormat:@"The helper couldn't do it (code %d). Open the Dopamine app and use Reboot Userspace instead.", code]);
+        }];
+    }]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+
+#pragma mark - Simple list (dependencies, preference files)
+
+@interface RWListController : UITableViewController
+@property (nonatomic, strong) NSArray<NSArray<NSString *> *> *rows; // @[title, subtitle]
+@property (nonatomic, copy) NSString *footer;
+@end
+
+@implementation RWListController
+- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return self.rows.count; }
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s { return self.footer; }
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"l"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"l"];
+    c.textLabel.text = self.rows[ip.row][0];
+    c.detailTextLabel.text = self.rows[ip.row].count > 1 ? self.rows[ip.row][1] : nil;
+    c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    c.selectionStyle = UITableViewCellSelectionStyleNone;
+    return c;
+}
+@end
+
+#pragma mark - Progress log
+
+typedef void (^RWFinish)(BOOL ok, NSString *message, NSString *path);
+typedef void (^RWWork)(RWLog log, RWFinish finish);
+
+@interface RWProgressController : UIViewController
+@property (nonatomic, copy) RWWork work;
+@property (nonatomic, copy) void (^onFinish)(RWProgressController *vc, BOOL ok, NSString *message, NSString *path);
+@end
+
+@implementation RWProgressController {
+    UITextView *_text;
+    NSMutableString *_log;
+    UIActivityIndicatorView *_spinner;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    _log = [NSMutableString string];
+    _text = [[UITextView alloc] initWithFrame:self.view.bounds];
+    _text.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _text.editable = NO;
+    _text.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    _text.textContainerInset = UIEdgeInsetsMake(12, 10, 24, 10);
+    [self.view addSubview:_text];
+    _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    [_spinner startAnimating];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:_spinner];
+    self.navigationItem.hidesBackButton = YES;
+    self.modalInPresentation = YES;
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.work) return;
+    RWWork work = self.work;
+    self.work = nil;
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
+    __weak RWProgressController *weakSelf = self;
+    RWLog log = ^(NSString *line) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf append:line]; });
+    };
+    RWFinish finish = ^(BOOL ok, NSString *message, NSString *path) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf finished:ok message:message path:path]; });
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ work(log, finish); });
+}
+- (void)append:(NSString *)line {
+    [_log appendFormat:@"%@\n", line];
+    _text.text = _log;
+    if (_text.contentSize.height > _text.bounds.size.height)
+        [_text scrollRangeToVisible:NSMakeRange(_log.length ? _log.length - 1 : 0, 1)];
+}
+- (void)finished:(BOOL)ok message:(NSString *)message path:(NSString *)path {
+    UIApplication.sharedApplication.idleTimerDisabled = NO;
+    [self append:ok ? @"\n✓ Done." : [NSString stringWithFormat:@"\n✗ %@", message ?: @"Failed."]];
+    self.navigationItem.hidesBackButton = NO;
+    self.modalInPresentation = NO;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction target:self action:@selector(shareLog:)];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Done" style:UIBarButtonItemStyleDone target:self action:@selector(done)];
+    if (self.onFinish) self.onFinish(self, ok, message, path);
+}
+- (void)shareLog:(UIBarButtonItem *)item {
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[_log.copy] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem = item;
+    [self presentViewController:share animated:YES completion:nil];
+}
+- (void)done { [self.navigationController popToRootViewControllerAnimated:YES]; }
+@end
+
+#pragma mark - Backup options
+
+@interface RWBackupController : UITableViewController
+@property (nonatomic, strong) NSArray<NSString *> *selected;
+@property (nonatomic, strong) NSDictionary<NSString *, RWPackage *> *installed;
+@end
+
+@implementation RWBackupController {
+    NSArray<NSString *> *_deps;
+    NSArray<NSDictionary *> *_prefs;
+    BOOL _loading;
+}
+- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"New Backup";
+    _loading = YES;
+    NSArray *sel = self.selected;
+    NSDictionary *inst = self.installed;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *deps = [RWCore dependenciesOf:sel installed:inst];
+        NSArray *prefs = [RWCore preferenceFilesFor:[sel arrayByAddingObjectsFromArray:deps]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_deps = deps;
+            self->_prefs = prefs;
+            self->_loading = NO;
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 3; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return s == 0 ? 2 : s == 1 ? 3 : 1; }
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return s == 0 ? @"Packages" : s == 1 ? @"Include" : nil; }
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    if (s == 0) return @"Dependencies that are part of the jailbreak itself (ElleKit, Procursus packages…) are left out.";
+    if (s == 1) return @"With .deb files the restore works offline. Debs come from the apt/Sileo cache when possible, otherwise they're rebuilt from the installed files.";
+    return [NSString stringWithFormat:@"Saved as a dated .zip in %@", [RWCore backupsDir]];
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    NSString *wait = _loading ? @"…" : nil;
+    if (ip.section == 0) {
+        c.textLabel.text = ip.row == 0 ? @"Selected" : @"Dependencies";
+        c.detailTextLabel.text = ip.row == 0 ? @(self.selected.count).stringValue : (wait ?: @(_deps.count).stringValue);
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (ip.section == 1) {
+        NSArray *titles = @[@".deb Files (offline restore)", @"Preferences", @"Sileo Sources"];
+        NSArray *keys = @[@"includeDebs", @"includePrefs", @"includeSources"];
+        c.textLabel.text = titles[ip.row];
+        if (ip.row == 1) c.detailTextLabel.text = wait ?: [NSString stringWithFormat:@"%lu files", (unsigned long)_prefs.count];
+        UISwitch *sw = [UISwitch new];
+        sw.on = [RWDefaults() boolForKey:keys[ip.row]];
+        sw.tag = ip.row;
+        [sw addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
+        c.accessoryView = sw;
+        // the Preferences row opens the list of files found; the others only toggle
+        if (ip.row != 1) c.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        c.textLabel.text = @"Create Backup";
+        c.textLabel.textColor = _loading ? UIColor.secondaryLabelColor : self.view.tintColor;
+        c.textLabel.font = [UIFont boldSystemFontOfSize:17];
+    }
+    return c;
+}
+- (void)toggled:(UISwitch *)sw {
+    NSArray *keys = @[@"includeDebs", @"includePrefs", @"includeSources"];
+    [RWDefaults() setBool:sw.on forKey:keys[sw.tag]];
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if (_loading) return;
+    if (ip.section == 0) {
+        RWListController *l = [RWListController new];
+        NSArray *ids = ip.row == 0 ? self.selected : _deps;
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSString *i in ids) {
+            RWPackage *p = self.installed[i];
+            [rows addObject:@[p.name ?: i, [NSString stringWithFormat:@"%@ • %@", i, p.version ?: @""]]];
+        }
+        l.rows = rows;
+        l.title = ip.row == 0 ? @"Selected" : @"Dependencies";
+        if (!rows.count) l.footer = @"None.";
+        [self.navigationController pushViewController:l animated:YES];
+    } else if (ip.section == 1 && ip.row == 1) {
+        RWListController *l = [RWListController new];
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSDictionary *p in _prefs)
+            [rows addObject:@[p[@"domain"], [p[@"location"] isEqualToString:@"jbroot"] ? @"jbroot /var/mobile/Library/Preferences" : @"/var/mobile/Library/Preferences"]];
+        l.rows = rows;
+        l.title = @"Preferences";
+        l.footer = rows.count ? @"Apple's own com.apple.* files are never included." : @"No preference files found for these packages.";
+        [self.navigationController pushViewController:l animated:YES];
+    } else if (ip.section == 2) {
+        [self start];
+    }
+}
+- (void)start {
+    NSArray *sel = self.selected, *deps = _deps;
+    BOOL debs = [RWDefaults() boolForKey:@"includeDebs"], prefs = [RWDefaults() boolForKey:@"includePrefs"], sources = [RWDefaults() boolForKey:@"includeSources"];
+    RWProgressController *p = [RWProgressController new];
+    p.title = @"Backing Up";
+    p.work = ^(RWLog log, RWFinish finish) {
+        NSString *err = nil;
+        NSString *zip = [RWCore backupPackages:sel dependencies:deps includeDebs:debs includePrefs:prefs includeSources:sources log:log error:&err];
+        finish(zip != nil, err, zip);
+    };
+    p.onFinish = ^(RWProgressController *vc, BOOL ok, NSString *message, NSString *path) {
+        vc.title = ok ? @"Backup Saved" : @"Backup Failed";
+        if (!ok) { RWAlert(vc, @"Backup Failed", message ?: @"Unknown error."); return; }
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Backup Saved" message:path.lastPathComponent preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"Share…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { RWShare(vc, path, nil); }]];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+        [vc presentViewController:a animated:YES completion:nil];
+    };
+    [self.navigationController pushViewController:p animated:YES];
+}
+@end
+
+#pragma mark - Package picker
+
+@interface RWPickerController : UITableViewController <UISearchResultsUpdating>
+@end
+
+@implementation RWPickerController {
+    NSDictionary<NSString *, RWPackage *> *_installed;
+    NSArray<RWPackage *> *_shown;
+    NSMutableSet<NSString *> *_selected;
+    UISegmentedControl *_filter;
+    UISearchController *_search;
+}
+- (instancetype)init { return [super initWithStyle:UITableViewStylePlain]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    _selected = [NSMutableSet set];
+    _filter = [[UISegmentedControl alloc] initWithItems:@[@"Tweaks", @"All Packages"]];
+    _filter.selectedSegmentIndex = 0;
+    [_filter addTarget:self action:@selector(refilter) forControlEvents:UIControlEventValueChanged];
+    self.navigationItem.titleView = _filter;
+    _search = [[UISearchController alloc] initWithSearchResultsController:nil];
+    _search.searchResultsUpdater = self;
+    _search.obscuresBackgroundDuringPresentation = NO;
+    self.navigationItem.searchController = _search;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Next" style:UIBarButtonItemStyleDone target:self action:@selector(next)];
+    self.tableView.rowHeight = 58;
+    _installed = [RWCore installedPackages];
+    [self refilter];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    self.navigationController.toolbarHidden = NO;
+    [self updateToolbar];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    self.navigationController.toolbarHidden = YES;
+}
+- (void)updateSearchResultsForSearchController:(UISearchController *)sc { [self refilter]; }
+- (void)refilter {
+    NSString *q = _search.searchBar.text.lowercaseString;
+    BOOL all = _filter.selectedSegmentIndex == 1;
+    NSMutableArray *out = [NSMutableArray array];
+    for (RWPackage *p in _installed.allValues) {
+        if (!all && (p.isBase || !p.isTweak)) continue;
+        if (q.length && [p.name.lowercaseString rangeOfString:q].location == NSNotFound &&
+            [p.identifier rangeOfString:q].location == NSNotFound) continue;
+        [out addObject:p];
+    }
+    [out sortUsingComparator:^NSComparisonResult(RWPackage *a, RWPackage *b) { return [a.name caseInsensitiveCompare:b.name]; }];
+    _shown = out;
+    [self.tableView reloadData];
+    [self updateToolbar];
+}
+- (void)updateToolbar {
+    BOOL allShownSelected = _shown.count > 0;
+    for (RWPackage *p in _shown) if (![_selected containsObject:p.identifier]) { allShownSelected = NO; break; }
+    UIBarButtonItem *toggle = [[UIBarButtonItem alloc] initWithTitle:allShownSelected ? @"Select None" : @"Select All"
+                                                               style:UIBarButtonItemStylePlain target:self action:@selector(toggleAll)];
+    UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+    UIBarButtonItem *count = [[UIBarButtonItem alloc] initWithTitle:[NSString stringWithFormat:@"%lu selected", (unsigned long)_selected.count]
+                                                              style:UIBarButtonItemStylePlain target:nil action:nil];
+    count.enabled = NO;
+    self.toolbarItems = @[toggle, flex, count];
+    self.navigationItem.rightBarButtonItem.enabled = _selected.count > 0;
+}
+- (void)toggleAll {
+    BOOL allShownSelected = _shown.count > 0;
+    for (RWPackage *p in _shown) if (![_selected containsObject:p.identifier]) { allShownSelected = NO; break; }
+    for (RWPackage *p in _shown) {
+        if (allShownSelected) [_selected removeObject:p.identifier];
+        else [_selected addObject:p.identifier];
+    }
+    [self.tableView reloadData];
+    [self updateToolbar];
+}
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return _shown.count; }
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+    return _shown.count ? nil : (_installed.count ? @"No packages match." : @"Couldn't read the dpkg status file.");
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"p"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"p"];
+    RWPackage *p = _shown[ip.row];
+    c.textLabel.text = p.name;
+    NSString *extra = p.isBase ? @" • core" : (p.autoInstalled ? @" • dependency" : @"");
+    c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", p.version, p.section.length ? p.section : p.identifier, extra];
+    c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    c.accessoryType = [_selected containsObject:p.identifier] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    NSString *ident = _shown[ip.row].identifier;
+    if ([_selected containsObject:ident]) [_selected removeObject:ident]; else [_selected addObject:ident];
+    [tv reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
+    [self updateToolbar];
+}
+- (void)next {
+    if (!_selected.count) return;
+    RWBackupController *b = [RWBackupController new];
+    b.installed = _installed;
+    b.selected = [_selected.allObjects sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
+    [self.navigationController pushViewController:b animated:YES];
+}
+@end
+
+#pragma mark - Restore
+
+@interface RWRestoreController : UITableViewController
+@property (nonatomic, copy) NSString *zipPath;
+@property (nonatomic, assign) BOOL importFirst;   // copy the zip into the backups folder when the restore starts
+@property (nonatomic, weak) RWHomeController *home;
+@end
+
+@implementation RWRestoreController {
+    NSString *_folder;
+    NSDictionary *_manifest;
+    NSDictionary<NSString *, RWPackage *> *_installed;
+    NSMutableSet<NSString *> *_chosen;
+    NSArray<NSDictionary *> *_packages;
+    BOOL _doPrefs, _doSources;
+    NSString *_loadError;
+}
+- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Restore";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Restore" style:UIBarButtonItemStyleDone target:self action:@selector(confirm)];
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    NSString *zip = self.zipPath;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *err = nil;
+        NSString *folder = [RWCore unpackZip:zip error:&err];
+        NSDictionary *manifest = nil;
+        if (folder) {
+            NSData *d = [NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"manifest.json"]];
+            manifest = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+            if (![manifest isKindOfClass:NSDictionary.class]) { manifest = nil; err = @"The backup's manifest.json can't be read."; }
+        }
+        NSDictionary *installed = [RWCore installedPackages];
+        dispatch_async(dispatch_get_main_queue(), ^{ [self loadedFolder:folder manifest:manifest installed:installed error:err]; });
+    });
+}
+- (void)loadedFolder:(NSString *)folder manifest:(NSDictionary *)manifest installed:(NSDictionary *)installed error:(NSString *)err {
+    _folder = folder;
+    _manifest = manifest;
+    _installed = installed;
+    _loadError = manifest ? nil : (err ?: @"Unknown error.");
+    _chosen = [NSMutableSet set];
+    NSMutableArray *pkgs = [NSMutableArray array];
+    for (NSDictionary *e in manifest[@"packages"]) {
+        if (![e isKindOfClass:NSDictionary.class] || ![e[@"id"] isKindOfClass:NSString.class]) continue;
+        [pkgs addObject:e];
+        if (!installed[e[@"id"]]) [_chosen addObject:e[@"id"]];
+    }
+    [pkgs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [(a[@"name"] ?: a[@"id"]) caseInsensitiveCompare:(b[@"name"] ?: b[@"id"])];
+    }];
+    _packages = pkgs;
+    _doPrefs = [manifest[@"prefs"] count] > 0;
+    _doSources = [manifest[@"sources"] count] > 0;
+    self.navigationItem.rightBarButtonItem.enabled = manifest != nil;
+    [self.tableView reloadData];
+}
+- (NSArray<NSString *> *)warnings {
+    NSMutableArray *w = [NSMutableArray array];
+    NSString *jb = [[RWCore jbroot] containsString:@".jbroot-"] ? @"roothide" : @"rootless";
+    if ([_manifest[@"jailbreak"] isKindOfClass:NSString.class] && ![_manifest[@"jailbreak"] isEqualToString:jb] && ![_manifest[@"jailbreak"] isEqualToString:@"unknown"])
+        [w addObject:[NSString stringWithFormat:@"Made on a %@ jailbreak; this device is %@. Packages may not work.", _manifest[@"jailbreak"], jb]];
+    NSString *ios = _manifest[@"iOS"];
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    if ([ios isKindOfClass:NSString.class] && [ios integerValue] != v.majorVersion)
+        [w addObject:[NSString stringWithFormat:@"Made on iOS %@; this device runs iOS %ld.", ios, (long)v.majorVersion]];
+    for (NSDictionary *e in _packages) {
+        NSString *arch = e[@"architecture"];
+        if ([arch isKindOfClass:NSString.class] && arch.length && ![arch isEqualToString:@"iphoneos-arm64e"] && ![arch isEqualToString:@"all"] && e[@"deb"])
+            [w addObject:[NSString stringWithFormat:@"%@ is built for %@, not iphoneos-arm64e.", e[@"name"] ?: e[@"id"], arch]];
+    }
+    return w;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _manifest ? 4 : 1; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+    if (!_manifest) return 1;
+    if (s == 0) return 3;
+    if (s == 1) return [self warnings].count;
+    if (s == 2) return 2;
+    return _packages.count;
+}
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+    if (!_manifest) return nil;
+    if (s == 0) return @"Backup";
+    if (s == 1) return [self warnings].count ? @"Warnings" : nil;
+    if (s == 2) return @"Restore";
+    return [NSString stringWithFormat:@"Packages (%lu to install)", (unsigned long)_chosen.count];
+}
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    if (!_manifest) return nil;
+    if (s == 2) return @"Sources are merged with yours (nothing is removed). Preferences overwrite the current files of the same name.";
+    if (s == 3) return @"Packages that are already installed are skipped. Close Sileo before restoring.";
+    return nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:(ip.section == 3 ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1) reuseIdentifier:nil];
+    c.selectionStyle = UITableViewCellSelectionStyleNone;
+    c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    if (!_manifest) {
+        c.textLabel.text = _loadError ? _loadError : @"Opening backup…";
+        c.textLabel.numberOfLines = 0;
+        if (!_loadError) {
+            UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            [sp startAnimating];
+            c.accessoryView = sp;
+        }
+        return c;
+    }
+    if (ip.section == 0) {
+        NSNumber *unix = _manifest[@"createdUnix"];
+        if (ip.row == 0) { c.textLabel.text = @"Created"; c.detailTextLabel.text = [unix isKindOfClass:NSNumber.class] ? [RWCore dateString:[NSDate dateWithTimeIntervalSince1970:unix.doubleValue]] : @"?"; }
+        if (ip.row == 1) { c.textLabel.text = @"Device"; c.detailTextLabel.text = [NSString stringWithFormat:@"%@, iOS %@", _manifest[@"device"] ?: @"?", _manifest[@"iOS"] ?: @"?"]; }
+        if (ip.row == 2) { c.textLabel.text = @"File"; c.detailTextLabel.text = self.zipPath.lastPathComponent; }
+    } else if (ip.section == 1) {
+        c.textLabel.text = [self warnings][ip.row];
+        c.textLabel.numberOfLines = 0;
+        c.textLabel.textColor = UIColor.systemOrangeColor;
+    } else if (ip.section == 2) {
+        UISwitch *sw = [UISwitch new];
+        sw.tag = ip.row;
+        [sw addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
+        if (ip.row == 0) {
+            c.textLabel.text = [NSString stringWithFormat:@"Sources (%lu files)", (unsigned long)[_manifest[@"sources"] count]];
+            sw.on = _doSources; sw.enabled = [_manifest[@"sources"] count] > 0;
+        } else {
+            c.textLabel.text = [NSString stringWithFormat:@"Preferences (%lu files)", (unsigned long)[_manifest[@"prefs"] count]];
+            sw.on = _doPrefs; sw.enabled = [_manifest[@"prefs"] count] > 0;
+        }
+        c.accessoryView = sw;
+    } else {
+        NSDictionary *e = _packages[ip.row];
+        RWPackage *have = _installed[e[@"id"]];
+        c.textLabel.text = e[@"name"] ?: e[@"id"];
+        NSString *how = have ? [NSString stringWithFormat:@"installed (%@)", have.version] : (e[@"deb"] ? @"offline .deb" : @"from sources");
+        c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", e[@"version"] ?: @"", how, [e[@"selected"] boolValue] ? @"" : @" • dependency"];
+        if (have) { c.textLabel.textColor = UIColor.secondaryLabelColor; }
+        else { c.selectionStyle = UITableViewCellSelectionStyleDefault; }
+        c.accessoryType = [_chosen containsObject:e[@"id"]] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    }
+    return c;
+}
+- (void)toggled:(UISwitch *)sw { if (sw.tag == 0) _doSources = sw.on; else _doPrefs = sw.on; }
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if (!_manifest || ip.section != 3) return;
+    NSString *ident = _packages[ip.row][@"id"];
+    if (_installed[ident]) return;
+    if ([_chosen containsObject:ident]) [_chosen removeObject:ident]; else [_chosen addObject:ident];
+    [tv reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+}
+- (void)confirm {
+    if (!_chosen.count && !_doPrefs && !_doSources) { RWAlert(self, @"Restore", @"Nothing is selected to restore."); return; }
+    NSString *msg = [NSString stringWithFormat:@"Install %lu package(s)%@%@ from this backup?", (unsigned long)_chosen.count,
+                     _doSources ? @", merge its sources" : @"", _doPrefs ? @" and overwrite preferences" : @""];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Restore Backup" message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Restore" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { [self start]; }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)start {
+    if (self.importFirst) {
+        NSString *imported = [RWCore importZip:self.zipPath];
+        self.importFirst = NO;
+        [self.home reload];
+        if (!imported) RWAlert(self, @"Import Failed", @"Couldn't copy the backup into the backups folder; restoring anyway.");
+    }
+    NSString *folder = _folder;
+    NSDictionary *manifest = _manifest;
+    NSArray *ids = _chosen.allObjects;
+    BOOL prefs = _doPrefs, sources = _doSources;
+    RWProgressController *p = [RWProgressController new];
+    p.title = @"Restoring";
+    p.work = ^(RWLog log, RWFinish finish) {
+        NSString *err = nil;
+        BOOL ok = [RWCore restoreFromFolder:folder manifest:manifest packages:ids prefs:prefs sources:sources log:log error:&err];
+        [RWCore cleanWorkDir];
+        finish(ok, err, nil);
+    };
+    p.onFinish = ^(RWProgressController *vc, BOOL ok, NSString *message, NSString *path) {
+        vc.title = ok ? @"Restored" : @"Restored with Problems";
+        RWAskUserspaceReboot(vc, ok ? @"Restore Complete" : @"Restore Finished with Problems",
+                             ok ? @"Do a userspace reboot now so the tweaks and settings load?"
+                                : [NSString stringWithFormat:@"%@\n\nDo a userspace reboot anyway?", message ?: @""]);
+    };
+    _folder = nil; // the work folder is cleaned after the restore
+    [self.navigationController pushViewController:p animated:YES];
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (_folder && self.isMovingFromParentViewController) {
+        [NSFileManager.defaultManager removeItemAtPath:_folder error:nil];
+        _folder = nil;
+    }
+}
+@end
+
+#pragma mark - Home
+
+@interface RWHomeController () <UIDocumentPickerDelegate>
+@end
+
+@implementation RWHomeController {
+    NSArray<RWBackupInfo *> *_backups;
+}
+- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Rewind17";
+    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    self.refreshControl = [UIRefreshControl new];
+    [self.refreshControl addTarget:self action:@selector(pulled) forControlEvents:UIControlEventValueChanged];
+    [[NSFileManager defaultManager] createDirectoryAtPath:[RWCore backupsDir] withIntermediateDirectories:YES attributes:nil error:nil];
+    [self reload];
+    if (![NSFileManager.defaultManager isExecutableFileAtPath:[RWCore helperPath]] || ![RWCore jbroot].length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            RWAlert(self, @"Setup Problem", [NSString stringWithFormat:@"jbroot: %@\nhelper: %@\n\nReinstall Rewind17 from Sileo if this looks wrong.",
+                                             [RWCore jbroot].length ? [RWCore jbroot] : @"not found", [RWCore helperPath]]);
+        });
+    }
+}
+- (void)viewWillAppear:(BOOL)animated { [super viewWillAppear:animated]; [self reload]; }
+- (void)pulled { [self reload]; [self.refreshControl endRefreshing]; }
+- (void)reload {
+    _backups = [RWCore savedBackups];
+    [self.tableView reloadData];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _backups.count ? 4 : 3; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+    if (s == 2) return MAX((NSInteger)_backups.count, 1);
+    return 1;
+}
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
+    return s == 0 ? @"Back Up" : s == 1 ? @"Restore" : s == 2 ? @"Saved Backups" : nil;
+}
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    if (s == 0) return @"Pick tweaks; their dependencies, preferences and your Sileo sources go into one dated .zip.";
+    if (s == 1) return @"Pick a Rewind17 .zip from Files, iCloud Drive or anywhere else.";
+    if (s == 2) return [NSString stringWithFormat:@"Stored in %@. Swipe a backup to share or delete it.", [RWCore backupsDir]];
+    return [NSString stringWithFormat:@"Rewind17 %@ by stefanncm", RW_VERSION];
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+    if (ip.section == 0) {
+        c.textLabel.text = @"New Backup…";
+        c.imageView.image = [UIImage systemImageNamed:@"plus.circle.fill"];
+    } else if (ip.section == 1) {
+        c.textLabel.text = @"Choose File…";
+        c.imageView.image = [UIImage systemImageNamed:@"folder"];
+    } else if (ip.section == 2) {
+        if (!_backups.count) {
+            c.textLabel.text = @"No backups yet";
+            c.textLabel.textColor = UIColor.secondaryLabelColor;
+            c.selectionStyle = UITableViewCellSelectionStyleNone;
+            return c;
+        }
+        RWBackupInfo *b = _backups[ip.row];
+        c.textLabel.text = [RWCore dateString:b.date];
+        NSArray *pkgs = b.manifest[@"packages"];
+        NSUInteger chosen = 0;
+        for (NSDictionary *e in pkgs) if ([e isKindOfClass:NSDictionary.class] && [e[@"selected"] boolValue]) chosen++;
+        c.detailTextLabel.text = b.manifest
+            ? [NSString stringWithFormat:@"%lu tweaks + %lu deps • %@", (unsigned long)chosen, (unsigned long)(pkgs.count - chosen), [RWCore sizeString:b.size]]
+            : [NSString stringWithFormat:@"%@ • not a Rewind17 backup", b.path.lastPathComponent];
+        c.imageView.image = [UIImage systemImageNamed:@"archivebox"];
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        c.textLabel.text = @"Delete All Backups";
+        c.textLabel.textColor = UIColor.systemRedColor;
+    }
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section == 0) {
+        [self.navigationController pushViewController:[RWPickerController new] animated:YES];
+    } else if (ip.section == 1) {
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeZIP] asCopy:YES];
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+    } else if (ip.section == 2 && _backups.count) {
+        RWBackupInfo *b = _backups[ip.row];
+        UITableViewCell *cell = [tv cellForRowAtIndexPath:ip];
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:[RWCore dateString:b.date] message:b.path.lastPathComponent preferredStyle:UIAlertControllerStyleActionSheet];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Restore…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self openRestore:b.path importFirst:NO]; }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Share…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { RWShare(self, b.path, cell); }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { [self confirmDelete:b]; }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        sheet.popoverPresentationController.sourceView = cell;
+        [self presentViewController:sheet animated:YES completion:nil];
+    } else if (ip.section == 3) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Delete All Backups"
+            message:[NSString stringWithFormat:@"Delete all %lu backups in %@? This can't be undone.", (unsigned long)_backups.count, [RWCore backupsDir]]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [a addAction:[UIAlertAction actionWithTitle:@"Delete All" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+            for (RWBackupInfo *b in self->_backups) [NSFileManager.defaultManager removeItemAtPath:b.path error:nil];
+            [self reload];
+        }]];
+        [self presentViewController:a animated:YES completion:nil];
+    }
+}
+- (void)confirmDelete:(RWBackupInfo *)b {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Delete Backup"
+        message:[NSString stringWithFormat:@"Delete the backup from %@? This can't be undone.", [RWCore dateString:b.date]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        [NSFileManager.defaultManager removeItemAtPath:b.path error:nil];
+        [self reload];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section != 2 || !_backups.count) return nil;
+    RWBackupInfo *b = _backups[ip.row];
+    UIContextualAction *del = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Delete"
+        handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) { done(NO); [self confirmDelete:b]; }];
+    UIContextualAction *share = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"Share"
+        handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) { done(YES); RWShare(self, b.path, [tv cellForRowAtIndexPath:ip]); }];
+    share.backgroundColor = UIColor.systemBlueColor;
+    return [UISwipeActionsConfiguration configurationWithActions:@[del, share]];
+}
+
+- (void)openRestore:(NSString *)zip importFirst:(BOOL)importFirst {
+    [self.navigationController popToRootViewControllerAnimated:NO];
+    RWRestoreController *r = [RWRestoreController new];
+    r.zipPath = zip;
+    r.importFirst = importFirst;
+    r.home = self;
+    [self.navigationController pushViewController:r animated:YES];
+}
+
+// A zip from the document picker or from "Open in Rewind17".
+- (void)handleIncomingFile:(NSURL *)url {
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"incoming"];
+    [NSFileManager.defaultManager createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *local = [tmpDir stringByAppendingPathComponent:url.lastPathComponent ?: @"backup.zip"];
+    [NSFileManager.defaultManager removeItemAtPath:local error:nil];
+    BOOL copied = [NSFileManager.defaultManager copyItemAtURL:url toURL:[NSURL fileURLWithPath:local] error:nil];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (!copied) { RWAlert(self, @"Can't Open", [NSString stringWithFormat:@"Couldn't read %@.", url.lastPathComponent]); return; }
+    NSDictionary *manifest = [RWCore manifestOfZip:local];
+    if (!manifest) { RWAlert(self, @"Not a Backup", [NSString stringWithFormat:@"%@ isn't a Rewind17 backup.", url.lastPathComponent]); return; }
+
+    NSNumber *unix = manifest[@"createdUnix"];
+    NSString *when = [unix isKindOfClass:NSNumber.class] ? [RWCore dateString:[NSDate dateWithTimeIntervalSince1970:unix.doubleValue]] : @"unknown date";
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:url.lastPathComponent
+        message:[NSString stringWithFormat:@"Backup from %@ with %lu packages. Import it into your saved backups, or restore it now and import it too?",
+                 when, (unsigned long)[manifest[@"packages"] count]]
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Import Only" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSString *path = [RWCore importZip:local];
+        [self reload];
+        if (!path) RWAlert(self, @"Import Failed", @"Couldn't copy the backup into the backups folder.");
+        else if (!path.length) RWAlert(self, @"Already Imported", @"This backup is already in your saved backups.");
+        else RWAlert(self, @"Backup Imported", [NSString stringWithFormat:@"Saved as %@. Nothing was installed or changed.", path.lastPathComponent]);
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Restore & Import" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        [self openRestore:local importFirst:YES];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (url) dispatch_async(dispatch_get_main_queue(), ^{ [self handleIncomingFile:url]; });
+}
+@end

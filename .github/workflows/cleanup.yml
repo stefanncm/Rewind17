@@ -1,0 +1,22 @@
+name: Remove old release files
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete every release file that is not a Rewind17 build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest --repo "${{ github.repository }}" --json assets --jq '.assets[].name' \
+            | grep -v -i 'rewind17' \
+            | while read -r name; do
+                echo "Deleting $name"
+                gh release delete-asset latest "$name" -y --repo "${{ github.repository }}"
+              done

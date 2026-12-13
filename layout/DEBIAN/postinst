@@ -1,0 +1,12 @@
+#!/bin/sh
+# make the helper setuid root and register the app (rootful, rootless and roothide)
+ROOT="${0%/var/lib/dpkg/info/*}"
+[ "$ROOT" = "$0" ] && ROOT=""
+for p in "$ROOT/usr/libexec/rewind17helper" "/usr/libexec/rewind17helper" "/var/jb/usr/libexec/rewind17helper"; do
+    if [ -f "$p" ]; then chown 0:0 "$p" 2>/dev/null; chmod 4755 "$p" 2>/dev/null; fi
+done
+mkdir -p /var/mobile/Documents/Rewind17 2>/dev/null && chown 501:501 /var/mobile/Documents/Rewind17 2>/dev/null
+for u in "$ROOT/usr/bin/uicache" "/usr/bin/uicache"; do
+    if [ -x "$u" ]; then "$u" -p "$ROOT/Applications/Rewind17.app" >/dev/null 2>&1 || "$u" -p /Applications/Rewind17.app >/dev/null 2>&1; break; fi
+done
+exit 0

@@ -1,0 +1,757 @@
+// RWCore: everything Rewind17 does that isn't UI.
+#import "RWCore.h"
+#import "RWZip.h"
+#import <spawn.h>
+#import <errno.h>
+#import <string.h>
+#import <unistd.h>
+#import <sys/sysctl.h>
+#import <sys/wait.h>
+
+extern char **environ;
+
+#pragma mark - Package
+
+@implementation RWPackage
+- (NSArray<NSArray<NSString *> *> *)dependencyGroups {
+    NSMutableArray *groups = [NSMutableArray array];
+    NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    for (NSString *field in @[@"Pre-Depends", @"Depends"]) {
+        NSString *value = self.fields[field];
+        if (!value.length) continue;
+        for (NSString *part in [value componentsSeparatedByString:@","]) {
+            NSMutableArray *alts = [NSMutableArray array];
+            for (NSString *alt in [part componentsSeparatedByString:@"|"]) {
+                NSString *n = alt;
+                NSRange r = [n rangeOfString:@"("];
+                if (r.location != NSNotFound) n = [n substringToIndex:r.location];
+                r = [n rangeOfString:@"["];
+                if (r.location != NSNotFound) n = [n substringToIndex:r.location];
+                n = [n stringByTrimmingCharactersInSet:ws];
+                r = [n rangeOfString:@":"];
+                if (r.location != NSNotFound) n = [n substringToIndex:r.location];
+                n = n.lowercaseString;
+                if (n.length) [alts addObject:n];
+            }
+            if (alts.count) [groups addObject:alts];
+        }
+    }
+    return groups;
+}
+@end
+
+@implementation RWBackupInfo
+@end
+
+#pragma mark - Core
+
+@implementation RWCore
+
++ (NSString *)jbroot {
+    static NSString *root;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        // The app lives in <jbroot>/Applications/Rewind17.app
+        NSString *bundle = NSBundle.mainBundle.bundlePath;
+        NSRange r = [bundle rangeOfString:@"/Applications/" options:NSBackwardsSearch];
+        if (r.location != NSNotFound && r.location > 0) {
+            NSString *candidate = [bundle substringToIndex:r.location];
+            if ([fm fileExistsAtPath:[candidate stringByAppendingPathComponent:@"var/lib/dpkg/status"]]) root = candidate;
+        }
+        if (!root) {
+            NSString *base = @"/var/containers/Bundle/Application";
+            for (NSString *d in [fm contentsOfDirectoryAtPath:base error:nil]) {
+                if (![d hasPrefix:@".jbroot-"]) continue;
+                NSString *candidate = [base stringByAppendingPathComponent:d];
+                if ([fm fileExistsAtPath:[candidate stringByAppendingPathComponent:@"var/lib/dpkg/status"]]) { root = candidate; break; }
+            }
+        }
+        if (!root && [fm fileExistsAtPath:@"/var/jb/var/lib/dpkg/status"]) root = @"/var/jb";
+        if (!root) root = @"";
+    });
+    return root;
+}
+
++ (NSString *)jb:(NSString *)path { return [[self jbroot] stringByAppendingString:path]; }
++ (NSString *)backupsDir { return @"/var/mobile/Documents/Rewind17"; }
++ (NSString *)workDir { return @"/var/mobile/Documents/Rewind17/.work"; }
++ (NSString *)helperPath { return [self jb:@"/usr/libexec/rewind17helper"]; }
+
+#pragma mark Packages
+
+static NSDictionary<NSString *, NSString *> *RWParseFields(NSString *paragraph) {
+    NSMutableDictionary *fields = [NSMutableDictionary dictionary];
+    NSString *key = nil;
+    for (NSString *line in [paragraph componentsSeparatedByString:@"\n"]) {
+        if (!line.length) continue;
+        unichar c = [line characterAtIndex:0];
+        if ((c == ' ' || c == '\t') && key) {
+            fields[key] = [NSString stringWithFormat:@"%@\n%@", fields[key], line];
+            continue;
+        }
+        NSRange r = [line rangeOfString:@":"];
+        if (r.location == NSNotFound) continue;
+        key = [line substringToIndex:r.location];
+        fields[key] = [[line substringFromIndex:r.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
+    return fields;
+}
+
+static BOOL RWIsBaseId(NSString *ident) {
+    static NSSet *exact;
+    static NSArray *prefixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        exact = [NSSet setWithArray:@[@"ellekit", @"mobilesubstrate", @"libroot", @"libroot-dopamine", @"dopamine",
+                                       @"rootlesshooks", @"roothide", @"org.coolstar.sileo", @"org.coolstar.sileonightly",
+                                       @"sileo", @"xyz.willy.zebra", @"firmware", @"apt", @"dpkg", @"bash", @"coreutils",
+                                       @"com.stefanncm.rewind17"]];
+        prefixes = @[@"cy+", @"gsc.", @"com.roothide.", @"roothide-", @"dopamine-", @"libroot", @"ellekit"];
+    });
+    if ([exact containsObject:ident]) return YES;
+    for (NSString *p in prefixes) if ([ident hasPrefix:p]) return YES;
+    return NO;
+}
+
+static NSSet<NSString *> *RWAutoInstalled(void) {
+    NSString *text = [NSString stringWithContentsOfFile:[RWCore jb:@"/var/lib/apt/extended_states"] encoding:NSUTF8StringEncoding error:nil];
+    NSMutableSet *set = [NSMutableSet set];
+    for (NSString *para in [text componentsSeparatedByString:@"\n\n"]) {
+        NSDictionary *f = RWParseFields(para);
+        if ([f[@"Auto-Installed"] isEqualToString:@"1"] && f[@"Package"]) [set addObject:f[@"Package"]];
+    }
+    return set;
+}
+
++ (NSArray<NSString *> *)filesOfPackage:(NSString *)identifier {
+    NSString *dir = [self jb:@"/var/lib/dpkg/info/"];
+    NSString *text = [NSString stringWithContentsOfFile:[dir stringByAppendingFormat:@"%@.list", identifier] encoding:NSUTF8StringEncoding error:nil];
+    if (!text) text = [NSString stringWithContentsOfFile:[dir stringByAppendingFormat:@"%@:iphoneos-arm64e.list", identifier] encoding:NSUTF8StringEncoding error:nil];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"])
+        if ([line hasPrefix:@"/"] && ![line isEqualToString:@"/."]) [out addObject:line];
+    return out;
+}
+
++ (NSDictionary<NSString *, RWPackage *> *)installedPackages {
+    NSString *status = [NSString stringWithContentsOfFile:[self jb:@"/var/lib/dpkg/status"] encoding:NSUTF8StringEncoding error:nil];
+    status = [status stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    NSSet *autos = RWAutoInstalled();
+    NSArray *tweakDirs = @[@"/Library/MobileSubstrate/DynamicLibraries/", @"/Library/TweakInject/", @"/usr/lib/TweakInject/",
+                           @"/Library/PreferenceBundles/", @"/Library/PreferenceLoader/", @"/Library/Themes/",
+                           @"/Applications/", @"/Library/Application Support/", @"/Library/Frameworks/"];
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *para in [status componentsSeparatedByString:@"\n\n"]) {
+        NSDictionary *f = RWParseFields(para);
+        NSString *ident = f[@"Package"];
+        if (!ident.length || ![f[@"Status"] hasSuffix:@" installed"]) continue;
+        RWPackage *p = [RWPackage new];
+        p.identifier = ident;
+        p.name = f[@"Name"].length ? f[@"Name"] : ident;
+        p.version = f[@"Version"] ?: @"";
+        p.section = f[@"Section"] ?: @"";
+        p.architecture = f[@"Architecture"] ?: @"";
+        p.maintainer = f[@"Maintainer"] ?: @"";
+        NSString *desc = f[@"Description"] ?: @"";
+        p.summary = [desc componentsSeparatedByString:@"\n"].firstObject ?: @"";
+        p.paragraph = [para stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+        p.fields = f;
+        p.autoInstalled = [autos containsObject:ident];
+        NSString *prio = [f[@"Priority"] lowercaseString];
+        p.isBase = RWIsBaseId(ident) || [[f[@"Essential"] lowercaseString] isEqualToString:@"yes"] ||
+                   [prio isEqualToString:@"required"] || [prio isEqualToString:@"important"] ||
+                   [p.maintainer rangeOfString:@"Procursus" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (!p.isBase) {
+            for (NSString *file in [self filesOfPackage:ident]) {
+                for (NSString *d in tweakDirs) if ([file hasPrefix:d] && file.length > d.length) { p.isTweak = YES; break; }
+                if (p.isTweak) break;
+            }
+        }
+        out[ident] = p;
+    }
+    return out;
+}
+
++ (NSArray<NSString *> *)dependenciesOf:(NSArray<NSString *> *)ids installed:(NSDictionary<NSString *, RWPackage *> *)installed {
+    NSMutableDictionary *provides = [NSMutableDictionary dictionary];
+    for (RWPackage *p in installed.allValues) {
+        for (NSString *prov in [p.fields[@"Provides"] componentsSeparatedByString:@","]) {
+            NSString *n = prov;
+            NSRange r = [n rangeOfString:@"("];
+            if (r.location != NSNotFound) n = [n substringToIndex:r.location];
+            n = [n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+            if (n.length && !provides[n]) provides[n] = p.identifier;
+        }
+    }
+    for (NSString *ident in installed) provides[ident] = ident;
+
+    NSMutableSet *seen = [NSMutableSet setWithArray:ids];
+    NSMutableArray *queue = [ids mutableCopy], *result = [NSMutableArray array];
+    while (queue.count) {
+        RWPackage *p = installed[queue.firstObject];
+        [queue removeObjectAtIndex:0];
+        for (NSArray *alts in p.dependencyGroups) {
+            NSString *resolved = nil;
+            for (NSString *a in alts) if ((resolved = provides[a])) break;
+            if (!resolved || [seen containsObject:resolved]) continue;
+            [seen addObject:resolved];
+            RWPackage *d = installed[resolved];
+            if (!d || d.isBase) continue;
+            [result addObject:resolved];
+            [queue addObject:resolved];
+        }
+    }
+    return [result sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
+}
+
+static void RWCollectDefaults(id obj, NSMutableSet *out) {
+    if ([obj isKindOfClass:NSDictionary.class]) {
+        [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+            if ([k isEqual:@"defaults"] && [v isKindOfClass:NSString.class]) [out addObject:v];
+            else RWCollectDefaults(v, out);
+        }];
+    } else if ([obj isKindOfClass:NSArray.class]) {
+        for (id v in (NSArray *)obj) RWCollectDefaults(v, out);
+    }
+}
+
++ (NSArray<NSDictionary *> *)preferenceFilesFor:(NSArray<NSString *> *)ids {
+    NSMutableSet<NSString *> *domains = [NSMutableSet set];
+    for (NSString *ident in ids) {
+        [domains addObject:ident];
+        for (NSString *file in [self filesOfPackage:ident]) {
+            if (![file.pathExtension.lowercaseString isEqualToString:@"plist"]) continue;
+            if ([file hasPrefix:@"/Library/PreferenceBundles/"] || [file hasPrefix:@"/Library/PreferenceLoader/Preferences/"]) {
+                id plist = (id)[NSDictionary dictionaryWithContentsOfFile:[self jb:file]];
+                if (!plist) plist = (id)[NSArray arrayWithContentsOfFile:[self jb:file]];
+                if ([file hasSuffix:@"/Info.plist"] && [plist isKindOfClass:NSDictionary.class]) {
+                    NSString *bid = plist[@"CFBundleIdentifier"];
+                    if ([bid isKindOfClass:NSString.class]) [domains addObject:bid];
+                } else {
+                    RWCollectDefaults(plist, domains);
+                }
+            } else if ([file hasPrefix:@"/var/mobile/Library/Preferences/"]) {
+                [domains addObject:file.lastPathComponent.stringByDeletingPathExtension];
+            }
+        }
+    }
+    for (NSString *d in domains.allObjects)
+        if ([d hasPrefix:@"com.apple."] || [d isEqualToString:@"com.apple"] || d.length < 3) [domains removeObject:d];
+
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *paths = [NSMutableSet set];
+    NSMutableArray *places = [NSMutableArray arrayWithObject:@[@"real", @"/var/mobile/Library/Preferences"]];
+    if ([self jbroot].length) [places insertObject:@[@"jbroot", [self jb:@"/var/mobile/Library/Preferences"]] atIndex:0];
+    for (NSArray *place in places) {
+        NSString *dir = place[1];
+        for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![f.pathExtension isEqualToString:@"plist"] || [f hasPrefix:@"com.apple."]) continue;
+            NSString *name = f.stringByDeletingPathExtension;
+            NSString *match = nil;
+            for (NSString *d in domains)
+                if ([name isEqualToString:d] || [name hasPrefix:[d stringByAppendingString:@"."]]) { match = d; break; }
+            if (!match) continue;
+            NSString *path = [dir stringByAppendingPathComponent:f];
+            NSString *real = path.stringByResolvingSymlinksInPath;
+            if ([paths containsObject:real]) continue;
+            [paths addObject:real];
+            [out addObject:@{ @"domain": name, @"path": path, @"location": place[0] }];
+        }
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"domain"] compare:b[@"domain"]]; }];
+    return out;
+}
+
+#pragma mark Backups list
+
++ (NSString *)dateString:(NSDate *)date {
+    return date ? [NSDateFormatter localizedStringFromDate:date dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle] : @"Unknown date";
+}
++ (NSString *)sizeString:(unsigned long long)bytes {
+    return [NSByteCountFormatter stringFromByteCount:(long long)bytes countStyle:NSByteCountFormatterCountStyleFile];
+}
+
++ (nullable NSDictionary *)manifestOfZip:(NSString *)zipPath {
+    size_t len = 0;
+    void *buf = rw_zip_read_entry(zipPath.fileSystemRepresentation, "manifest.json", &len);
+    if (!buf) return nil;
+    NSData *data = [NSData dataWithBytesNoCopy:buf length:len freeWhenDone:YES];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [obj isKindOfClass:NSDictionary.class] ? obj : nil;
+}
+
++ (NSArray<RWBackupInfo *> *)savedBackups {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *f in [fm contentsOfDirectoryAtPath:[self backupsDir] error:nil]) {
+        if (![f.pathExtension.lowercaseString isEqualToString:@"zip"]) continue;
+        RWBackupInfo *b = [RWBackupInfo new];
+        b.path = [[self backupsDir] stringByAppendingPathComponent:f];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:b.path error:nil];
+        b.size = attrs.fileSize;
+        b.manifest = [self manifestOfZip:b.path];
+        NSNumber *unix = b.manifest[@"createdUnix"];
+        b.date = [unix isKindOfClass:NSNumber.class] ? [NSDate dateWithTimeIntervalSince1970:unix.doubleValue] : (attrs.fileModificationDate ?: NSDate.distantPast);
+        [out addObject:b];
+    }
+    [out sortUsingComparator:^NSComparisonResult(RWBackupInfo *a, RWBackupInfo *b) { return [b.date compare:a.date]; }];
+    return out;
+}
+
++ (nullable NSString *)importZip:(NSString *)path {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:[self backupsDir] withIntermediateDirectories:YES attributes:nil error:nil];
+    if ([path.stringByDeletingLastPathComponent.stringByStandardizingPath isEqualToString:[self backupsDir].stringByStandardizingPath]) return @"";
+    unsigned long long size = [fm attributesOfItemAtPath:path error:nil].fileSize;
+    NSData *mine = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (!mine) return nil;
+    for (RWBackupInfo *b in [self savedBackups]) {
+        if (b.size != size) continue;
+        NSData *other = [NSData dataWithContentsOfFile:b.path options:NSDataReadingMappedIfSafe error:nil];
+        if ([other isEqualToData:mine]) return @"";
+    }
+    NSString *base = path.lastPathComponent.stringByDeletingPathExtension;
+    if (!base.length) base = @"Rewind17-Backup";
+    NSString *dest = [[self backupsDir] stringByAppendingPathComponent:[base stringByAppendingPathExtension:@"zip"]];
+    for (int i = 2; [fm fileExistsAtPath:dest] && i < 1000; i++)
+        dest = [[self backupsDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%d.zip", base, i]];
+    return [fm copyItemAtPath:path toPath:dest error:nil] ? dest : nil;
+}
+
+#pragma mark Helper
+
++ (int)runHelper:(NSArray<NSString *> *)args log:(nullable RWLog)log {
+    NSString *path = [self helperPath];
+    if (![NSFileManager.defaultManager isExecutableFileAtPath:path]) {
+        if (log) log([NSString stringWithFormat:@"Helper not found at %@. Reinstall Rewind17.", path]);
+        return -1;
+    }
+    NSMutableArray *all = [NSMutableArray arrayWithObject:path];
+    [all addObjectsFromArray:args];
+    char **argv = calloc(all.count + 1, sizeof(char *));
+    for (NSUInteger i = 0; i < all.count; i++) argv[i] = strdup([all[i] fileSystemRepresentation]);
+
+    int fds[2];
+    if (pipe(fds) != 0) { for (NSUInteger i = 0; i < all.count; i++) free(argv[i]); free(argv); return -1; }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    pid_t pid = 0;
+    int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    for (NSUInteger i = 0; i < all.count; i++) free(argv[i]);
+    free(argv);
+    if (err != 0) {
+        close(fds[0]);
+        if (log) log([NSString stringWithFormat:@"Couldn't start the helper (%s).", strerror(err)]);
+        return -1;
+    }
+    NSMutableData *pending = [NSMutableData data];
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        [pending appendBytes:buf length:(NSUInteger)n];
+        while (YES) {
+            const char *bytes = pending.bytes;
+            const char *nl = memchr(bytes, '\n', pending.length);
+            if (!nl) break;
+            NSUInteger len = (NSUInteger)(nl - bytes);
+            NSString *line = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
+            [pending replaceBytesInRange:NSMakeRange(0, len + 1) withBytes:NULL length:0];
+            if (log && line.length) log(line);
+        }
+    }
+    if (pending.length && log) log([[NSString alloc] initWithData:pending encoding:NSUTF8StringEncoding] ?: @"");
+    close(fds[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
++ (void)userspaceRebootWithCompletion:(void (^)(int code))failed {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int code = [self runHelper:@[@"reboot"] log:nil];
+        // still alive: the reboot didn't happen
+        dispatch_async(dispatch_get_main_queue(), ^{ failed(code); });
+    });
+}
+
+#pragma mark Backup
+
+static NSString *RWStamp(NSDate *date) {
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    f.dateFormat = @"yyyy-MM-dd_HH-mm-ss";
+    return [f stringFromDate:date];
+}
+
+static NSString *RWDeviceModel(void) {
+    char buf[64] = "";
+    size_t len = sizeof(buf);
+    sysctlbyname("hw.machine", buf, &len, NULL, 0);
+    return @(buf);
+}
+
+// Control file for a repack: the status paragraph without the fields dpkg adds on install.
+static NSString *RWControlFrom(RWPackage *p) {
+    NSSet *drop = [NSSet setWithArray:@[@"status", @"config-version", @"conffiles"]];
+    NSMutableArray *lines = [NSMutableArray array];
+    BOOL skipping = NO;
+    for (NSString *line in [p.paragraph componentsSeparatedByString:@"\n"]) {
+        if (!line.length) continue;
+        unichar c = [line characterAtIndex:0];
+        if (c == ' ' || c == '\t') { if (!skipping) [lines addObject:line]; continue; }
+        NSRange r = [line rangeOfString:@":"];
+        NSString *key = r.location == NSNotFound ? @"" : [line substringToIndex:r.location].lowercaseString;
+        skipping = [drop containsObject:key];
+        if (!skipping) [lines addObject:line];
+    }
+    return [[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+}
+
++ (nullable NSString *)cachedDebFor:(RWPackage *)p {
+    NSString *version = [p.version stringByReplacingOccurrencesOfString:@":" withString:@"%3a"];
+    NSString *prefix = [NSString stringWithFormat:@"%@_%@_", p.identifier, version];
+    NSString *prefixPlain = [NSString stringWithFormat:@"%@_%@_", p.identifier, p.version];
+    NSArray *dirs = @[[self jb:@"/var/cache/apt/archives"],
+                      [self jb:@"/var/mobile/Library/Caches/org.coolstar.SileoStore"],
+                      @"/var/mobile/Library/Caches/org.coolstar.SileoStore",
+                      [self jb:@"/var/mobile/Library/Application Support/Sileo"]];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *dir in dirs) {
+        NSDirectoryEnumerator *e = [fm enumeratorAtPath:dir];
+        NSString *rel;
+        while ((rel = [e nextObject])) {
+            if (e.level > 4) { [e skipDescendants]; continue; }
+            NSString *name = rel.lastPathComponent;
+            if (![name.pathExtension isEqualToString:@"deb"]) continue;
+            if ([name hasPrefix:prefix] || [name hasPrefix:prefixPlain]) return [dir stringByAppendingPathComponent:rel];
+        }
+    }
+    return nil;
+}
+
++ (nullable NSString *)backupPackages:(NSArray<NSString *> *)selected dependencies:(NSArray<NSString *> *)deps
+                           includeDebs:(BOOL)includeDebs includePrefs:(BOOL)includePrefs includeSources:(BOOL)includeSources
+                                   log:(RWLog)log error:(NSString **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDate *now = [NSDate date];
+    NSString *stamp = RWStamp(now);
+    NSString *work = [[self workDir] stringByAppendingPathComponent:[@"backup-" stringByAppendingString:stamp]];
+    NSString *debsDir = [work stringByAppendingPathComponent:@"debs"];
+    [fm removeItemAtPath:work error:nil];
+    if (![fm createDirectoryAtPath:work withIntermediateDirectories:YES attributes:nil error:nil]) {
+        if (error) *error = @"Couldn't create the work folder in Documents/Rewind17.";
+        return nil;
+    }
+    NSDictionary<NSString *, RWPackage *> *installed = [self installedPackages];
+    NSMutableArray *ids = [selected mutableCopy];
+    for (NSString *d in deps) if (![ids containsObject:d]) [ids addObject:d];
+
+    // 1. packages
+    log([NSString stringWithFormat:@"Backing up %lu package(s)…", (unsigned long)ids.count]);
+    NSMutableArray *entries = [NSMutableArray array];
+    NSString *infoDir = [self jb:@"/var/lib/dpkg/info"];
+    int cached = 0, repacked = 0, failed = 0;
+    if (includeDebs) [fm createDirectoryAtPath:debsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *ident in ids) {
+        RWPackage *p = installed[ident];
+        if (!p) { log([NSString stringWithFormat:@"• %@ is no longer installed, skipped", ident]); continue; }
+        NSMutableArray *flatDeps = [NSMutableArray array];
+        for (NSArray *g in p.dependencyGroups) [flatDeps addObject:[g componentsJoinedByString:@" | "]];
+        NSMutableDictionary *entry = [@{ @"id": ident, @"name": p.name, @"version": p.version,
+                                         @"architecture": p.architecture, @"section": p.section,
+                                         @"selected": @([selected containsObject:ident]), @"depends": flatDeps } mutableCopy];
+        if (includeDebs && !p.isBase) {
+            NSString *dest = [debsDir stringByAppendingPathComponent:[ident stringByAppendingPathExtension:@"deb"]];
+            NSString *cache = [self cachedDebFor:p];
+            if (cache && [fm copyItemAtPath:cache toPath:dest error:nil]) {
+                entry[@"deb"] = [@"debs/" stringByAppendingString:dest.lastPathComponent];
+                entry[@"debSource"] = @"cache";
+                cached++;
+                log([NSString stringWithFormat:@"• %@ %@: original .deb from cache", p.name, p.version]);
+            } else {
+                NSString *ctrl = [debsDir stringByAppendingPathComponent:[@".ctrl-" stringByAppendingString:ident]];
+                [fm createDirectoryAtPath:ctrl withIntermediateDirectories:YES attributes:nil error:nil];
+                [RWControlFrom(p) writeToFile:[ctrl stringByAppendingPathComponent:@"control"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                for (NSString *ext in @[@"preinst", @"postinst", @"prerm", @"postrm", @"triggers", @"shlibs", @"conffiles", @"extrainst_"]) {
+                    NSString *src = [infoDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", ident, ext]];
+                    if ([fm fileExistsAtPath:src]) [fm copyItemAtPath:src toPath:[ctrl stringByAppendingPathComponent:ext] error:nil];
+                }
+                NSMutableArray *out = [NSMutableArray array];
+                int rc = [self runHelper:@[@"repack", ident, debsDir] log:^(NSString *line) { [out addObject:line]; }];
+                [fm removeItemAtPath:ctrl error:nil];
+                if (rc == 0 && [fm fileExistsAtPath:dest]) {
+                    entry[@"deb"] = [@"debs/" stringByAppendingString:dest.lastPathComponent];
+                    entry[@"debSource"] = @"repack";
+                    repacked++;
+                    log([NSString stringWithFormat:@"• %@ %@: rebuilt .deb", p.name, p.version]);
+                    for (NSString *l in out) log([@"    " stringByAppendingString:l]);
+                } else {
+                    failed++;
+                    log([NSString stringWithFormat:@"• %@ %@: couldn't rebuild the .deb (%d), it will be reinstalled from your sources", p.name, p.version, rc]);
+                    for (NSString *l in out) log([@"    " stringByAppendingString:l]);
+                }
+            }
+        } else {
+            log([NSString stringWithFormat:@"• %@ %@%@", p.name, p.version, p.isBase ? @" (core package, name only)" : @""]);
+        }
+        [entries addObject:entry];
+    }
+    if (includeDebs) log([NSString stringWithFormat:@"Debs: %d from cache, %d rebuilt, %d without a deb.", cached, repacked, failed]);
+
+    // 2. preferences
+    NSMutableArray *prefEntries = [NSMutableArray array];
+    if (includePrefs) {
+        NSArray *prefs = [self preferenceFilesFor:ids];
+        for (NSDictionary *pf in prefs) {
+            NSString *relDir = [@"prefs" stringByAppendingPathComponent:pf[@"location"]];
+            NSString *dir = [work stringByAppendingPathComponent:relDir];
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *name = [pf[@"path"] lastPathComponent];
+            NSData *data = [NSData dataWithContentsOfFile:pf[@"path"]];
+            if (data && [data writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES]) {
+                [prefEntries addObject:@{ @"domain": pf[@"domain"], @"location": pf[@"location"],
+                                          @"file": [relDir stringByAppendingPathComponent:name] }];
+            } else {
+                log([NSString stringWithFormat:@"Couldn't read %@", pf[@"path"]]);
+            }
+        }
+        log([NSString stringWithFormat:@"Preferences: %lu file(s).", (unsigned long)prefEntries.count]);
+    }
+
+    // 3. sources
+    NSMutableArray *sourceEntries = [NSMutableArray array];
+    if (includeSources) {
+        NSString *dir = [work stringByAppendingPathComponent:@"sources"];
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *src = [self jb:@"/etc/apt/sources.list.d"];
+        for (NSString *f in [fm contentsOfDirectoryAtPath:src error:nil]) {
+            if (!([f hasSuffix:@".sources"] || [f hasSuffix:@".list"])) continue;
+            if ([fm copyItemAtPath:[src stringByAppendingPathComponent:f] toPath:[dir stringByAppendingPathComponent:f] error:nil])
+                [sourceEntries addObject:[@"sources/" stringByAppendingString:f]];
+        }
+        NSString *main = [self jb:@"/etc/apt/sources.list"];
+        NSString *mainText = [NSString stringWithContentsOfFile:main encoding:NSUTF8StringEncoding error:nil];
+        if ([mainText rangeOfString:@"deb "].location != NSNotFound &&
+            [fm copyItemAtPath:main toPath:[dir stringByAppendingPathComponent:@"sources.list"] error:nil])
+            [sourceEntries addObject:@"sources/sources.list"];
+        log([NSString stringWithFormat:@"Sources: %lu file(s).", (unsigned long)sourceEntries.count]);
+    }
+
+    // 4. manifest
+    NSISO8601DateFormatter *iso = [NSISO8601DateFormatter new];
+    iso.timeZone = NSTimeZone.localTimeZone;
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    NSDictionary *manifest = @{
+        @"format": @1, @"app": @"Rewind17", @"appVersion": RW_VERSION,
+        @"created": [iso stringFromDate:now], @"createdUnix": @((long long)now.timeIntervalSince1970),
+        @"device": RWDeviceModel(),
+        @"iOS": [NSString stringWithFormat:@"%ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion],
+        @"jailbreak": [[self jbroot] containsString:@".jbroot-"] ? @"roothide" : ([[self jbroot] isEqualToString:@"/var/jb"] ? @"rootless" : @"unknown"),
+        @"packages": entries, @"prefs": prefEntries, @"sources": sourceEntries,
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+    [json writeToFile:[work stringByAppendingPathComponent:@"manifest.json"] atomically:YES];
+
+    // 5. zip
+    log(@"Writing the zip…");
+    [fm createDirectoryAtPath:[self backupsDir] withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *zip = [[self backupsDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"Rewind17-%@.zip", stamp]];
+    char err[512] = "";
+    int rc = rw_zip_dir(work.fileSystemRepresentation, zip.fileSystemRepresentation, err, sizeof(err));
+    [fm removeItemAtPath:work error:nil];
+    if (rc != 0) {
+        if (error) *error = [NSString stringWithFormat:@"Couldn't write the zip: %s", err];
+        return nil;
+    }
+    log([NSString stringWithFormat:@"Saved %@ (%@).", zip.lastPathComponent, [self sizeString:[fm attributesOfItemAtPath:zip error:nil].fileSize]]);
+    return zip;
+}
+
+#pragma mark Restore
+
++ (void)cleanWorkDir {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *f in [fm contentsOfDirectoryAtPath:[self workDir] error:nil])
+        [fm removeItemAtPath:[[self workDir] stringByAppendingPathComponent:f] error:nil];
+}
+
++ (nullable NSString *)unpackZip:(NSString *)zipPath error:(NSString **)error {
+    NSString *dir = [[self workDir] stringByAppendingPathComponent:[@"restore-" stringByAppendingString:RWStamp([NSDate date])]];
+    [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+    char err[512] = "";
+    if (rw_unzip(zipPath.fileSystemRepresentation, dir.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        if (error) *error = @(err);
+        [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        return nil;
+    }
+    if (![NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"manifest.json"]]) {
+        if (error) *error = @"This zip has no manifest.json, so it isn't a Rewind17 backup.";
+        [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        return nil;
+    }
+    return dir;
+}
+
+static NSString *RWNormURI(NSString *uri) {
+    NSString *u = uri.lowercaseString;
+    for (NSString *scheme in @[@"https://", @"http://"]) if ([u hasPrefix:scheme]) u = [u substringFromIndex:scheme.length];
+    while ([u hasSuffix:@"/"]) u = [u substringToIndex:u.length - 1];
+    return u;
+}
+
+static NSArray<NSString *> *RWURIsInStanza(NSString *stanza) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *line in [stanza componentsSeparatedByString:@"\n"]) {
+        if (![line.lowercaseString hasPrefix:@"uris:"]) continue;
+        for (NSString *u in [[line substringFromIndex:5] componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet])
+            if (u.length) [out addObject:RWNormURI(u)];
+    }
+    return out;
+}
+
+static NSString *RWURIInListLine(NSString *line) {
+    NSString *t = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (!([t hasPrefix:@"deb "] || [t hasPrefix:@"deb-src "])) return nil;
+    NSArray *tokens = [t componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    BOOL inOptions = NO;
+    for (NSUInteger i = 1; i < tokens.count; i++) {
+        NSString *tok = tokens[i];
+        if (!tok.length) continue;
+        if ([tok hasPrefix:@"["]) inOptions = YES;
+        if (inOptions) { if ([tok hasSuffix:@"]"]) inOptions = NO; continue; }
+        return RWNormURI(tok);
+    }
+    return nil;
+}
+
+static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
+    NSString *text = [[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    if (!text) return;
+    if ([path hasSuffix:@".sources"]) [set addObjectsFromArray:RWURIsInStanza(text)];
+    else for (NSString *line in [text componentsSeparatedByString:@"\n"]) { NSString *u = RWURIInListLine(line); if (u) [set addObject:u]; }
+}
+
+// Writes merged source files into outDir. Returns how many files were written.
++ (int)mergeSourcesFrom:(NSString *)srcDir into:(NSString *)outDir log:(RWLog)log {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *live = [self jb:@"/etc/apt/sources.list.d"];
+    NSMutableSet *existing = [NSMutableSet set];
+    for (NSString *f in [fm contentsOfDirectoryAtPath:live error:nil]) RWAddURIsOfFile([live stringByAppendingPathComponent:f], existing);
+    RWAddURIsOfFile([self jb:@"/etc/apt/sources.list"], existing);
+    [fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
+    int written = 0;
+    for (NSString *f in [fm contentsOfDirectoryAtPath:srcDir error:nil]) {
+        BOOL isSources = [f hasSuffix:@".sources"];
+        if (!isSources && ![f hasSuffix:@".list"]) continue;
+        NSString *text = [[NSString stringWithContentsOfFile:[srcDir stringByAppendingPathComponent:f] encoding:NSUTF8StringEncoding error:nil]
+                          stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+        if (!text) continue;
+        NSMutableArray *kept = [NSMutableArray array];
+        if (isSources) {
+            for (NSString *stanza in [text componentsSeparatedByString:@"\n\n"]) {
+                NSString *s = [stanza stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                NSArray *uris = RWURIsInStanza(s);
+                if (!uris.count) continue;
+                BOOL allThere = YES;
+                for (NSString *u in uris) if (![existing containsObject:u]) allThere = NO;
+                if (allThere) continue;
+                [existing addObjectsFromArray:uris];
+                [kept addObject:s];
+            }
+        } else {
+            for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+                NSString *u = RWURIInListLine(line);
+                if (!u || [existing containsObject:u]) continue;
+                [existing addObject:u];
+                [kept addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]];
+            }
+        }
+        if (!kept.count) { log([NSString stringWithFormat:@"• %@: every source is already added", f]); continue; }
+        NSString *outName = [f isEqualToString:@"sources.list"] ? @"rewind17-restored.list" : f;
+        NSString *current = [[NSString stringWithContentsOfFile:[live stringByAppendingPathComponent:outName] encoding:NSUTF8StringEncoding error:nil]
+                             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        NSString *joined = [kept componentsJoinedByString:isSources ? @"\n\n" : @"\n"];
+        NSString *merged = current.length ? [NSString stringWithFormat:@"%@%@%@\n", current, isSources ? @"\n\n" : @"\n", joined]
+                                          : [joined stringByAppendingString:@"\n"];
+        if ([merged writeToFile:[outDir stringByAppendingPathComponent:outName] atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+            written++;
+            log([NSString stringWithFormat:@"• %@: adding %lu source(s)", outName, (unsigned long)kept.count]);
+        }
+    }
+    return written;
+}
+
++ (BOOL)restoreFromFolder:(NSString *)folder manifest:(NSDictionary *)manifest packages:(nullable NSArray<NSString *> *)packageIds
+                    prefs:(BOOL)prefs sources:(BOOL)sources log:(RWLog)log error:(NSString **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *problems = [NSMutableArray array];
+
+    // 1. sources first, so apt can download what has no .deb
+    if (sources && [manifest[@"sources"] count]) {
+        log(@"— Sources —");
+        NSString *out = [folder stringByAppendingPathComponent:@"sources-out"];
+        int n = [self mergeSourcesFrom:[folder stringByAppendingPathComponent:@"sources"] into:out log:log];
+        if (n > 0) {
+            int rc = [self runHelper:@[@"sources", out] log:log];
+            if (rc != 0) [problems addObject:[NSString stringWithFormat:@"sources (%d)", rc]];
+        }
+    }
+
+    // 2. packages
+    if (packageIds.count) {
+        log(@"— Packages —");
+        NSDictionary *installed = [self installedPackages];
+        NSMutableArray *lines = [NSMutableArray array];
+        for (NSDictionary *entry in manifest[@"packages"]) {
+            NSString *ident = entry[@"id"];
+            if (![ident isKindOfClass:NSString.class] || ![packageIds containsObject:ident]) continue;
+            RWPackage *have = installed[ident];
+            if (have) { log([NSString stringWithFormat:@"• %@: already installed (%@)", entry[@"name"] ?: ident, have.version]); continue; }
+            NSString *deb = entry[@"deb"];
+            NSString *debPath = [deb isKindOfClass:NSString.class] ? [folder stringByAppendingPathComponent:deb] : nil;
+            if (debPath && [fm fileExistsAtPath:debPath]) {
+                [lines addObject:debPath];
+                log([NSString stringWithFormat:@"• %@ %@: from the backup's .deb", entry[@"name"] ?: ident, entry[@"version"] ?: @""]);
+            } else {
+                [lines addObject:ident];
+                log([NSString stringWithFormat:@"• %@: from your sources", entry[@"name"] ?: ident]);
+            }
+        }
+        if (lines.count) {
+            [[[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:[folder stringByAppendingPathComponent:@"install.txt"]
+                                                                                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            int rc = [self runHelper:@[@"install", folder] log:log];
+            if (rc != 0) [problems addObject:[NSString stringWithFormat:@"package install (%d)", rc]];
+        } else {
+            log(@"Nothing to install.");
+        }
+    }
+
+    // 3. preferences
+    if (prefs && [manifest[@"prefs"] count]) {
+        log(@"— Preferences —");
+        for (NSString *loc in @[@"jbroot", @"real"]) {
+            NSString *dir = [[folder stringByAppendingPathComponent:@"prefs"] stringByAppendingPathComponent:loc];
+            if (![fm contentsOfDirectoryAtPath:dir error:nil].count) continue;
+            if ([loc isEqualToString:@"jbroot"] && ![self jbroot].length) continue;
+            int rc = [self runHelper:@[@"prefs", dir, loc] log:log];
+            if (rc != 0) [problems addObject:[NSString stringWithFormat:@"preferences (%d)", rc]];
+        }
+        [self runHelper:@[@"cfprefsd"] log:log];
+    }
+
+    if (problems.count) {
+        if (error) *error = [NSString stringWithFormat:@"Some steps had problems: %@. Check the log above.", [problems componentsJoinedByString:@", "]];
+        return NO;
+    }
+    return YES;
+}
+
+@end

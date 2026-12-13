@@ -1,0 +1,81 @@
+// RWCore: everything Rewind17 does that isn't UI.
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+#define RW_VERSION @"1.0.0"
+#define RW_DOMAIN @"com.local.rewind17"
+
+typedef void (^RWLog)(NSString *line);
+
+@interface RWPackage : NSObject
+@property (nonatomic, copy) NSString *identifier;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy) NSString *version;
+@property (nonatomic, copy) NSString *section;
+@property (nonatomic, copy) NSString *architecture;
+@property (nonatomic, copy) NSString *maintainer;
+@property (nonatomic, copy) NSString *summary;
+@property (nonatomic, copy) NSString *paragraph;          // raw dpkg status paragraph
+@property (nonatomic, strong) NSDictionary<NSString *, NSString *> *fields;
+@property (nonatomic, assign) BOOL isBase;                 // bootstrap / jailbreak core: never repacked
+@property (nonatomic, assign) BOOL isTweak;                // installs tweak, prefs, theme or app files
+@property (nonatomic, assign) BOOL autoInstalled;          // apt marked it as a dependency
+// [[alt1, alt2], [dep2], ...] package names from Pre-Depends + Depends
+- (NSArray<NSArray<NSString *> *> *)dependencyGroups;
+@end
+
+@interface RWBackupInfo : NSObject
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, strong) NSDate *date;
+@property (nonatomic, assign) unsigned long long size;
+@property (nonatomic, strong, nullable) NSDictionary *manifest;
+@end
+
+@interface RWCore : NSObject
++ (NSString *)jbroot;
++ (NSString *)jb:(NSString *)path;
++ (NSString *)backupsDir;
++ (NSString *)workDir;
++ (NSString *)helperPath;
+
+// Packages
++ (NSDictionary<NSString *, RWPackage *> *)installedPackages;
++ (NSArray<NSString *> *)filesOfPackage:(NSString *)identifier;
+// Installed, non-base dependencies of ids (recursively), not including ids themselves.
++ (NSArray<NSString *> *)dependenciesOf:(NSArray<NSString *> *)ids installed:(NSDictionary<NSString *, RWPackage *> *)installed;
+// Preference files of the packages: @[@{domain, path, location(jbroot|real)}]
++ (NSArray<NSDictionary *> *)preferenceFilesFor:(NSArray<NSString *> *)ids;
+
+// Backups list
++ (NSArray<RWBackupInfo *> *)savedBackups;
++ (nullable NSDictionary *)manifestOfZip:(NSString *)zipPath;
+// Copies a zip into the backups folder. Returns the new path, @"" if an identical copy exists, nil on failure.
++ (nullable NSString *)importZip:(NSString *)path;
++ (NSString *)dateString:(NSDate *)date;
++ (NSString *)sizeString:(unsigned long long)bytes;
+
+// Work (run on a background queue)
++ (nullable NSString *)backupPackages:(NSArray<NSString *> *)selected
+                          dependencies:(NSArray<NSString *> *)deps
+                           includeDebs:(BOOL)debs
+                          includePrefs:(BOOL)prefs
+                        includeSources:(BOOL)sources
+                                   log:(RWLog)log
+                                 error:(NSString *_Nullable *_Nullable)error;
++ (nullable NSString *)unpackZip:(NSString *)zipPath error:(NSString *_Nullable *_Nullable)error;
++ (BOOL)restoreFromFolder:(NSString *)folder
+                 manifest:(NSDictionary *)manifest
+                 packages:(nullable NSArray<NSString *> *)packageIds   // nil = skip packages
+                    prefs:(BOOL)prefs
+                  sources:(BOOL)sources
+                      log:(RWLog)log
+                    error:(NSString *_Nullable *_Nullable)error;
++ (void)cleanWorkDir;
+
+// Helper
++ (int)runHelper:(NSArray<NSString *> *)args log:(nullable RWLog)log;
++ (void)userspaceRebootWithCompletion:(void (^)(int code))failed;
+@end
+
+NS_ASSUME_NONNULL_END

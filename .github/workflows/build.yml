@@ -1,0 +1,93 @@
+name: Build roothide deb
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ldid make xz dpkg
+
+      - name: Install RootHide Theos + iOS SDK
+        run: |
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          mkdir -p "$HOME/theos/sdks"
+          cp -R "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$HOME/theos/sdks/"
+
+      - name: Stamp version into the app
+        run: |
+          VER=$(grep '^Version:' control | awk '{print $2}')
+          sed -i '' "s/@VERSION@/$VER/g" rewind17app/Resources/Info.plist
+          sed -i '' "s/#define RW_VERSION @\"[^\"]*\"/#define RW_VERSION @\"$VER\"/" rewind17app/RWCore.h
+
+      - name: Build
+        run: gmake package FINALPACKAGE=1 THEOS="$HOME/theos"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rewind17-roothide
+          path: packages/*.deb
+
+      - name: Remove previous release (keep only the newest build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete latest --cleanup-tag -y --repo "${{ github.repository }}" || true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Rewind17 (latest build)
+          body: "Rewind17 for RootHide Dopamine. Easiest: add the Sileo source https://stefanncm.github.io/Rewind17/ - or install this deb with Sileo or Filza. The app appears on the home screen."
+          files: packages/*.deb
+          make_latest: true
+
+  repo:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Rewind17-roothide
+          path: newdeb
+
+      - name: Get the current Sileo repo (gh-pages branch)
+        run: |
+          git fetch origin gh-pages --depth 1 && git worktree add site origin/gh-pages || { git worktree add --detach site && cd site && git checkout --orphan gh-pages && git rm -rf . -q || true; }
+
+      - name: Build the Sileo repo
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq dpkg-dev apt-utils xz-utils bzip2 zstd >/dev/null
+          VER=$(grep '^Version:' control | awk '{print $2}')
+          mkdir -p site/debs site/depictions
+          cp newdeb/*.deb site/debs/
+          # keep the 5 newest versions
+          ls -1t site/debs/*.deb | tail -n +6 | xargs -r rm -f
+          cp repo/CydiaIcon.png repo/icon.png repo/index.html site/
+          sed "s/@VERSION@/$VER/" repo/rewind17.json > site/depictions/rewind17.json
+          sed "s/@VERSION@/$VER/" repo/rewind17.html > site/depictions/rewind17.html
+          touch site/.nojekyll
+          cd site
+          dpkg-scanpackages -m debs /dev/null > Packages
+          gzip -9kf Packages; bzip2 -9kf Packages; xz -9kf Packages; zstd -19 -qf Packages -o Packages.zst
+          apt-ftparchive -c ../repo/repo.conf release . > Release
+
+      - name: Publish
+        run: |
+          cd site
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -qm "Repo: Rewind17 $(grep '^Version:' ../control | awk '{print $2}')" || exit 0
+          git push -q origin HEAD:gh-pages
