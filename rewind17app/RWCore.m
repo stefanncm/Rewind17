@@ -143,7 +143,7 @@ static NSSet<NSString *> *RWAutoInstalled(void) {
                            @"/Applications/", @"/Library/Application Support/", @"/Library/Frameworks/"];
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     for (NSString *para in [status componentsSeparatedByString:@"\n\n"]) {
-        NSDictionary *f = RWParseFields(para);
+        NSDictionary<NSString *, NSString *> *f = RWParseFields(para);
         NSString *ident = f[@"Package"];
         if (!ident.length || ![f[@"Status"] hasSuffix:@" installed"]) continue;
         RWPackage *p = [RWPackage new];
