@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.0.3"
+#define RW_VERSION @"1.1.0"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
@@ -38,6 +38,10 @@ typedef void (^RWLog)(NSString *line);
 + (NSString *)backupsDir;
 + (NSString *)workDir;
 + (NSString *)helperPath;
+// @"roothide", @"rootless" or @"unknown"
++ (NSString *)jailbreakType;
+// dpkg architecture packages must have here: iphoneos-arm64e (roothide) or iphoneos-arm64 (rootless)
++ (NSString *)packageArchitecture;
 
 // Packages
 + (NSDictionary<NSString *, RWPackage *> *)installedPackages;
@@ -63,6 +67,8 @@ typedef void (^RWLog)(NSString *line);
                         includeSources:(BOOL)sources
                                    log:(RWLog)log
                                  error:(NSString *_Nullable *_Nullable)error;
+// Can this backup's .deb files be installed on this jailbreak (same roothide/rootless type)?
++ (BOOL)debsFitThisJailbreak:(NSDictionary *)manifest;
 + (nullable NSString *)unpackZip:(NSString *)zipPath error:(NSString *_Nullable *_Nullable)error;
 + (BOOL)restoreFromFolder:(NSString *)folder
                  manifest:(NSDictionary *)manifest

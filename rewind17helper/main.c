@@ -162,9 +162,18 @@ static int cmd_repack(const char *pkg, const char *outdir) {
     jb(list, sizeof(list), rel);
     FILE *f = fopen(list, "r");
     if (!f) {
-        snprintf(rel, sizeof(rel), "/var/lib/dpkg/info/%s:iphoneos-arm64e.list", pkg);
-        jb(list, sizeof(list), rel);
-        f = fopen(list, "r");
+        // multiarch name: <pkg>:<arch>.list
+        char info[PATH_MAX], prefix[PATH_MAX];
+        jb(info, sizeof(info), "/var/lib/dpkg/info");
+        snprintf(prefix, sizeof(prefix), "%s:", pkg);
+        DIR *d = opendir(info);
+        struct dirent *e;
+        while (d && !f && (e = readdir(d)))
+            if (strncmp(e->d_name, prefix, strlen(prefix)) == 0 && ends_with(e->d_name, ".list")) {
+                snprintf(list, sizeof(list), "%s/%s", info, e->d_name);
+                f = fopen(list, "r");
+            }
+        if (d) closedir(d);
     }
     if (!f) { fprintf(stderr, "no file list for %s\n", pkg); return 3; }
 
@@ -182,10 +191,11 @@ static int cmd_repack(const char *pkg, const char *outdir) {
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (line[0] != '/' || !strcmp(line, "/.") || strstr(line, "/../")) continue;
-        // dpkg on roothide wrote each file at jbroot + path and the kernel followed any links on the way,
-        // so reading jbroot + path finds exactly what was installed
+        // roothide: dpkg wrote each file at jbroot + path (the kernel followed any links on the way).
+        // rootless: paths are real already (/var/jb/...).
         char src[PATH_MAX], dst[PATH_MAX];
-        jb(src, sizeof(src), line);
+        if (gRootHide) jb(src, sizeof(src), line);
+        else snprintf(src, sizeof(src), "%s", line);
         snprintf(dst, sizeof(dst), "%s%s", stage, line);
         struct stat st, target;
         if (lstat(src, &st) != 0) {

@@ -415,17 +415,21 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 }
 - (NSArray<NSString *> *)warnings {
     NSMutableArray *w = [NSMutableArray array];
-    NSString *jb = [[RWCore jbroot] containsString:@".jbroot-"] ? @"roothide" : @"rootless";
-    if ([_manifest[@"jailbreak"] isKindOfClass:NSString.class] && ![_manifest[@"jailbreak"] isEqualToString:jb] && ![_manifest[@"jailbreak"] isEqualToString:@"unknown"])
-        [w addObject:[NSString stringWithFormat:@"Made on a %@ jailbreak; this device is %@. Packages may not work.", _manifest[@"jailbreak"], jb]];
+    BOOL fits = [RWCore debsFitThisJailbreak:_manifest];
+    if (!fits)
+        [w addObject:[NSString stringWithFormat:@"Made on a %@ jailbreak; this one is %@. The backup's .deb files can't be used here, so every package is installed from your sources (they must offer a %@ version). Preferences and sources still restore.",
+                      _manifest[@"jailbreak"] ?: @"roothide", [RWCore jailbreakType], [RWCore jailbreakType]]];
     NSString *ios = _manifest[@"iOS"];
     NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
     if ([ios isKindOfClass:NSString.class] && [ios integerValue] != v.majorVersion)
-        [w addObject:[NSString stringWithFormat:@"Made on iOS %@; this device runs iOS %ld.", ios, (long)v.majorVersion]];
-    for (NSDictionary *e in _packages) {
-        NSString *arch = e[@"architecture"];
-        if ([arch isKindOfClass:NSString.class] && arch.length && ![arch isEqualToString:@"iphoneos-arm64e"] && ![arch isEqualToString:@"all"] && e[@"deb"])
-            [w addObject:[NSString stringWithFormat:@"%@ is built for %@, not iphoneos-arm64e.", e[@"name"] ?: e[@"id"], arch]];
+        [w addObject:[NSString stringWithFormat:@"Made on iOS %@; this device runs iOS %ld.%ld. Some tweaks only work on one iOS version.", ios, (long)v.majorVersion, (long)v.minorVersion]];
+    if (fits) {
+        NSString *want = [RWCore packageArchitecture];
+        for (NSDictionary *e in _packages) {
+            NSString *arch = e[@"architecture"];
+            if ([arch isKindOfClass:NSString.class] && arch.length && ![arch isEqualToString:want] && ![arch isEqualToString:@"all"] && e[@"deb"])
+                [w addObject:[NSString stringWithFormat:@"%@ is built for %@, not %@.", e[@"name"] ?: e[@"id"], arch, want]];
+        }
     }
     return w;
 }
@@ -490,7 +494,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         RWPackage *have = _installed[e[@"id"]];
         c.textLabel.text = e[@"name"] ?: e[@"id"];
         NSString *how = have ? [NSString stringWithFormat:@"installed (%@)", have.version]
-                      : !e[@"deb"] ? @"from sources"
+                      : (!e[@"deb"] || ![RWCore debsFitThisJailbreak:_manifest]) ? @"from sources"
                       : [e[@"debMissingFiles"] intValue] > 0 ? [NSString stringWithFormat:@"offline .deb, %d files missing", [e[@"debMissingFiles"] intValue]]
                       : @"offline .deb";
         c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", e[@"version"] ?: @"", how, [e[@"selected"] boolValue] ? @"" : @" • dependency"];
@@ -597,7 +601,8 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if (s == 0) return @"Pick tweaks; their dependencies, preferences and your Sileo sources go into one dated .zip.";
     if (s == 1) return @"Pick a Rewind17 .zip from Files, iCloud Drive or anywhere else.";
     if (s == 2) return [NSString stringWithFormat:@"Stored in %@. Swipe a backup to share or delete it.", [RWCore backupsDir]];
-    return [NSString stringWithFormat:@"Rewind17 %@ by stefanncm", RW_VERSION];
+    return [NSString stringWithFormat:@"Rewind17 %@ by stefanncm\n%@ • iOS %@ • %@", RW_VERSION, [RWCore jailbreakType],
+            UIDevice.currentDevice.systemVersion, [RWCore packageArchitecture]];
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];

@@ -78,6 +78,17 @@ extern char **environ;
 + (NSString *)workDir { return @"/var/mobile/Documents/Rewind17/.work"; }
 + (NSString *)helperPath { return [self jb:@"/usr/libexec/rewind17helper"]; }
 
++ (NSString *)jailbreakType {
+    NSString *root = [self jbroot];
+    if ([root containsString:@"/.jbroot-"]) return @"roothide";
+    if (root.length) return @"rootless";
+    return @"unknown";
+}
+
++ (NSString *)packageArchitecture {
+    return [[self jailbreakType] isEqualToString:@"rootless"] ? @"iphoneos-arm64" : @"iphoneos-arm64e";
+}
+
 #pragma mark Packages
 
 static NSDictionary<NSString *, NSString *> *RWParseFields(NSString *paragraph) {
@@ -124,13 +135,30 @@ static NSSet<NSString *> *RWAutoInstalled(void) {
     return set;
 }
 
+// Files a package installed, as paths inside jbroot (rootless "/var/jb/..." prefixes are removed).
 + (NSArray<NSString *> *)filesOfPackage:(NSString *)identifier {
-    NSString *dir = [self jb:@"/var/lib/dpkg/info/"];
-    NSString *text = [NSString stringWithContentsOfFile:[dir stringByAppendingFormat:@"%@.list", identifier] encoding:NSUTF8StringEncoding error:nil];
-    if (!text) text = [NSString stringWithContentsOfFile:[dir stringByAppendingFormat:@"%@:iphoneos-arm64e.list", identifier] encoding:NSUTF8StringEncoding error:nil];
+    NSString *dir = [self jb:@"/var/lib/dpkg/info"];
+    NSString *text = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:[identifier stringByAppendingString:@".list"]]
+                                               encoding:NSUTF8StringEncoding error:nil];
+    if (!text) {
+        NSString *prefix = [identifier stringByAppendingString:@":"];
+        for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil])
+            if ([f hasPrefix:prefix] && [f hasSuffix:@".list"]) {
+                text = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:f] encoding:NSUTF8StringEncoding error:nil];
+                break;
+            }
+    }
+    BOOL rootless = [[self jailbreakType] isEqualToString:@"rootless"];
     NSMutableArray *out = [NSMutableArray array];
-    for (NSString *line in [text componentsSeparatedByString:@"\n"])
-        if ([line hasPrefix:@"/"] && ![line isEqualToString:@"/."]) [out addObject:line];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSString *path = line;
+        if (![path hasPrefix:@"/"] || [path isEqualToString:@"/."]) continue;
+        if (rootless) {
+            if (![path hasPrefix:@"/var/jb/"]) continue;          // "/var", "/var/jb" and anything outside jbroot
+            path = [path substringFromIndex:7];
+        }
+        [out addObject:path];
+    }
     return out;
 }
 
@@ -583,7 +611,7 @@ static NSString *RWControlFrom(RWPackage *p) {
         @"created": [iso stringFromDate:now], @"createdUnix": @((long long)now.timeIntervalSince1970),
         @"device": RWDeviceModel(),
         @"iOS": [NSString stringWithFormat:@"%ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion],
-        @"jailbreak": [[self jbroot] containsString:@".jbroot-"] ? @"roothide" : ([[self jbroot] isEqualToString:@"/var/jb"] ? @"rootless" : @"unknown"),
+        @"jailbreak": [self jailbreakType], @"packageArchitecture": [self packageArchitecture],
         @"packages": entries, @"prefs": prefEntries, @"sources": sourceEntries,
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
@@ -718,6 +746,13 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
     return written;
 }
 
+// Can this backup's .deb files be installed on this jailbreak? Old backups without a type count as roothide.
++ (BOOL)debsFitThisJailbreak:(NSDictionary *)manifest {
+    NSString *type = [manifest[@"jailbreak"] isKindOfClass:NSString.class] ? manifest[@"jailbreak"] : @"roothide";
+    if ([type isEqualToString:@"unknown"]) type = @"roothide";
+    return [type isEqualToString:[self jailbreakType]];
+}
+
 + (BOOL)restoreFromFolder:(NSString *)folder manifest:(NSDictionary *)manifest packages:(nullable NSArray<NSString *> *)packageIds
                     prefs:(BOOL)prefs sources:(BOOL)sources log:(RWLog)log error:(NSString **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -738,13 +773,17 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
     if (packageIds.count) {
         log(@"— Packages —");
         NSDictionary *installed = [self installedPackages];
+        BOOL sameJailbreak = [self debsFitThisJailbreak:manifest];
+        if (!sameJailbreak)
+            log([NSString stringWithFormat:@"This backup was made on a %@ jailbreak and this one is %@: its .deb files don't fit here, so every package comes from your sources.",
+                 manifest[@"jailbreak"], [self jailbreakType]]);
         NSMutableArray *lines = [NSMutableArray array];
         for (NSDictionary *entry in manifest[@"packages"]) {
             NSString *ident = entry[@"id"];
             if (![ident isKindOfClass:NSString.class] || ![packageIds containsObject:ident]) continue;
             RWPackage *have = installed[ident];
             if (have) { log([NSString stringWithFormat:@"• %@: already installed (%@)", entry[@"name"] ?: ident, have.version]); continue; }
-            NSString *deb = entry[@"deb"];
+            NSString *deb = sameJailbreak ? entry[@"deb"] : nil;
             NSString *debPath = [deb isKindOfClass:NSString.class] ? [folder stringByAppendingPathComponent:deb] : nil;
             if (debPath && [fm fileExistsAtPath:debPath]) {
                 [lines addObject:debPath];

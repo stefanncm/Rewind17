@@ -1,4 +1,4 @@
-name: Build roothide deb
+name: Build Rewind17 (roothide + rootless)
 
 on:
   push:
@@ -16,12 +16,15 @@ jobs:
       - name: Install build tools
         run: brew install ldid make xz dpkg
 
-      - name: Install RootHide Theos + iOS SDK
+      - name: Install Theos (RootHide fork + official) and the iOS SDK
         run: |
           git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos-rootless"
           git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
-          mkdir -p "$HOME/theos/sdks"
-          cp -R "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$HOME/theos/sdks/"
+          for t in "$HOME/theos" "$HOME/theos-rootless"; do
+            mkdir -p "$t/sdks"
+            cp -R "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$t/sdks/"
+          done
 
       - name: Stamp version into the app
         run: |
@@ -29,13 +32,38 @@ jobs:
           sed -i '' "s/@VERSION@/$VER/g" rewind17app/Resources/Info.plist
           sed -i '' "s/#define RW_VERSION @\"[^\"]*\"/#define RW_VERSION @\"$VER\"/" rewind17app/RWCore.h
 
-      - name: Build
-        run: gmake package FINALPACKAGE=1 THEOS="$HOME/theos"
+      - name: Build RootHide deb (iphoneos-arm64e)
+        run: |
+          gmake package FINALPACKAGE=1 THEOS="$HOME/theos" THEOS_PACKAGE_SCHEME=roothide
+          mkdir -p out && mv packages/*.deb out/
+
+      - name: Build rootless deb (iphoneos-arm64)
+        run: |
+          rm -rf .theos packages
+          cp control control.orig
+          sed -i '' 's/^Architecture: .*/Architecture: iphoneos-arm64/' control
+          gmake package FINALPACKAGE=1 THEOS="$HOME/theos-rootless" THEOS_PACKAGE_SCHEME=rootless
+          mv packages/*.deb out/
+          mv control.orig control
+
+      - name: Check both debs
+        run: |
+          ls -la out
+          for f in out/*.deb; do
+            echo "== $f"
+            dpkg-deb -f "$f" Package Version Architecture
+            dpkg-deb -c "$f" | grep -E 'Rewind17.app/Rewind17$|rewind17helper$'
+          done
+          [ "$(ls out/*_iphoneos-arm64e.deb | wc -l)" -eq 1 ] || { echo "missing roothide deb"; exit 1; }
+          [ "$(ls out/*_iphoneos-arm64.deb | wc -l)" -eq 1 ] || { echo "missing rootless deb"; exit 1; }
+          dpkg-deb -c out/*_iphoneos-arm64.deb | grep -q './var/jb/Applications/Rewind17.app/Rewind17$' || { echo "rootless deb is not under /var/jb"; exit 1; }
+          dpkg-deb -c out/*_iphoneos-arm64.deb | grep 'rewind17helper$' | grep -q '^-rwsr' || { echo "rootless helper is not setuid"; exit 1; }
+          dpkg-deb -c out/*_iphoneos-arm64e.deb | grep 'rewind17helper$' | grep -q '^-rwsr' || { echo "roothide helper is not setuid"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Rewind17-roothide
-          path: packages/*.deb
+          name: Rewind17-debs
+          path: out/*.deb
 
       - name: Remove previous release (keep only the newest build)
         env:
@@ -47,8 +75,8 @@ jobs:
         with:
           tag_name: latest
           name: Rewind17 (latest build)
-          body: "Rewind17 for RootHide Dopamine. Easiest: add the Sileo source https://stefanncm.github.io/Rewind17/ - or install this deb with Sileo or Filza. The app appears on the home screen."
-          files: packages/*.deb
+          body: "Rewind17 for Dopamine on iOS 15-17. RootHide: the iphoneos-arm64e deb. Rootless: the iphoneos-arm64 deb. Easiest: add the Sileo source https://stefanncm.github.io/Rewind17/ and Sileo picks the right one. The app appears on the home screen."
+          files: out/*.deb
           make_latest: true
 
   repo:
@@ -59,7 +87,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: Rewind17-roothide
+          name: Rewind17-debs
           path: newdeb
 
       - name: Get the current Sileo repo (gh-pages branch)
@@ -72,8 +100,8 @@ jobs:
           VER=$(grep '^Version:' control | awk '{print $2}')
           mkdir -p site/debs site/depictions
           cp newdeb/*.deb site/debs/
-          # keep the 5 newest versions
-          ls -1t site/debs/*.deb | tail -n +6 | xargs -r rm -f
+          # keep the 5 newest versions of each (roothide + rootless)
+          for a in iphoneos-arm64e iphoneos-arm64; do ls -1t site/debs/*_"$a".deb 2>/dev/null | tail -n +6 | xargs -r rm -f; done
           cp repo/CydiaIcon.png repo/icon.png repo/index.html site/
           sed "s/@VERSION@/$VER/" repo/rewind17.json > site/depictions/rewind17.json
           sed "s/@VERSION@/$VER/" repo/rewind17.html > site/depictions/rewind17.html
