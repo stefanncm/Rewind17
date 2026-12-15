@@ -277,6 +277,8 @@ static int cmd_repack(const char *pkg, const char *outdir) {
 static char gUnmetName[MAX_UNMET][128];
 static char gUnmetWhy[MAX_UNMET][256];
 static int gUnmetCount = 0;
+static char gRemoved[1024] = "";   // packages apt wanted to remove (it refuses: --no-remove)
+static int gInRemoved = 0;
 
 static void note_unmet(const char *line) {
     // "E: Unable to locate package com.foo.bar": no source offers it
@@ -317,6 +319,8 @@ static int run_capture(const char *path, char *const argv[], char *badList, size
     if (badList) badList[0] = 0;
     if (lastErr) lastErr[0] = 0;
     gUnmetCount = 0;
+    gRemoved[0] = 0;
+    gInRemoved = 0;
     if (access(path, X_OK) != 0) { fprintf(stderr, "missing %s\n", path); return -1; }
     int fds[2];
     if (pipe(fds) != 0) return -1;
@@ -346,6 +350,14 @@ static int run_capture(const char *path, char *const argv[], char *badList, size
         }
         if (lastErr && strncmp(line, "E: ", 3) == 0) snprintf(lastErr, errLen, "%s", line + 3);
         note_unmet(line);
+        if (!strncmp(line, "The following packages will be REMOVED:", 39)) gInRemoved = 1;
+        else if (gInRemoved && line[0] == ' ') {
+            const char *names = line + strspn(line, " ");
+            if (strlen(gRemoved) + strlen(names) + 3 < sizeof(gRemoved)) {
+                if (gRemoved[0]) strcat(gRemoved, " ");
+                strcat(gRemoved, names);
+            }
+        } else gInRemoved = 0;
     }
     if (in) fclose(in); else close(fds[0]);
     int st = 0;
@@ -443,6 +455,7 @@ static int cmd_install(const char *workdir) {
         "-o", "Acquire::Retries=1",
         "-o", "Dpkg::Options::=--force-confdef",
         "-o", "Dpkg::Options::=--force-confold",
+        "--no-remove",                 // a restore must never remove what is installed
         "--allow-downgrades" };
     size_t no = sizeof(opts) / sizeof(opts[0]);
     char **argv = calloc(no + items + 8, sizeof(char *));
@@ -484,7 +497,10 @@ static int cmd_install(const char *workdir) {
             const char *why = active[i] ? unmet_reason(label[i]) : NULL;
             if (why) { FAIL(i, why); dropped++; }
         }
-        if (!dropped) break;                       // a different kind of failure: go one at a time
+        if (!dropped) {                            // a different kind of failure: go one at a time
+            if (gRemoved[0]) printf("Some package would replace installed package(s) (%s); finding which one.\n", gRemoved);
+            break;
+        }
         printf("Trying again without %zu package(s) that can't be installed here.\n", dropped);
     }
 
@@ -507,6 +523,11 @@ static int cmd_install(const char *workdir) {
                 r = run_capture(aptget, argv, bad, sizeof(bad), lastErr, sizeof(lastErr));
             if (r != 0) {
                 const char *why = unmet_reason(label[k]);
+                char removeWhy[1200];
+                if (!why && gRemoved[0]) {
+                    snprintf(removeWhy, sizeof(removeWhy), "skipped, it would replace installed package(s): %s", gRemoved);
+                    why = removeWhy;
+                }
                 FAIL(k, why ? why : (lastErr[0] ? lastErr : "apt-get failed"));
                 dpkg_configure_pending();
             }

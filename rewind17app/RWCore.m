@@ -607,6 +607,10 @@ static NSString *RWControlFrom(RWPackage *p) {
         NSMutableDictionary *entry = [@{ @"id": ident, @"name": p.name, @"version": p.version,
                                          @"architecture": p.architecture, @"section": p.section,
                                          @"selected": @([selected containsObject:ident]), @"depends": flatDeps } mutableCopy];
+        for (NSString *field in @[@"Provides", @"Conflicts", @"Replaces", @"Breaks"]) {
+            NSString *v = p.fields[field];
+            if (v.length) entry[field.lowercaseString] = v;
+        }
         if (includeDebs && !RWNeverBackUp(p)) {
             NSString *dest = [debsDir stringByAppendingPathComponent:[ident stringByAppendingPathExtension:@"deb"]];
             NSString *cache = [self cachedDebFor:p index:debIndex];
@@ -879,6 +883,40 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
     return written;
 }
 
+// Names in a Provides/Conflicts field, without versions.
+static NSSet<NSString *> *RWNames(NSString *field) {
+    NSMutableSet *out = [NSMutableSet set];
+    for (NSString *part in [field componentsSeparatedByString:@","]) {
+        NSString *n = [[part componentsSeparatedByString:@"("].firstObject stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+        n = [n componentsSeparatedByString:@":"].firstObject;
+        if (n.length) [out addObject:n];
+    }
+    return out;
+}
+
+// If an installed package already does what this backup package does (the tweak loader, or anything
+// providing the same thing), returns that package's name: restoring would make apt replace it.
++ (nullable NSString *)installedPackageCovering:(NSDictionary *)entry installed:(NSDictionary<NSString *, RWPackage *> *)installed {
+    static NSSet *loaders;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        loaders = [NSSet setWithArray:@[@"ellekit", @"org.coolstar.libhooker", @"com.ex.substitute", @"mobilesubstrate",
+                                        @"com.saurik.substrate", @"science.xnu.substitute"]];
+    });
+    NSString *ident = entry[@"id"];
+    if ([loaders containsObject:ident])
+        for (NSString *l in loaders) if (![l isEqualToString:ident] && installed[l]) return l;
+
+    NSMutableSet *mine = [RWNames([entry[@"provides"] isKindOfClass:NSString.class] ? entry[@"provides"] : @"") mutableCopy];
+    NSSet *conflicts = RWNames([entry[@"conflicts"] isKindOfClass:NSString.class] ? entry[@"conflicts"] : @"");
+    for (RWPackage *p in installed.allValues) {
+        if ([p.identifier isEqualToString:ident]) continue;
+        if ([conflicts containsObject:p.identifier]) return p.identifier;
+        if (mine.count && [RWNames(p.fields[@"Provides"] ?: @"") intersectsSet:mine]) return p.identifier;
+    }
+    return nil;
+}
+
 // Install lines sorted so every package comes after the packages it depends on (as recorded in the backup).
 + (NSArray<NSString *> *)dependencyOrder:(NSArray<NSString *> *)lines ids:(NSArray<NSString *> *)ids manifest:(NSDictionary *)manifest {
     NSMutableDictionary<NSString *, NSArray *> *deps = [NSMutableDictionary dictionary];
@@ -948,6 +986,11 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
             if (![ident isKindOfClass:NSString.class] || ![packageIds containsObject:ident]) continue;
             RWPackage *have = installed[ident];
             if (have) { log([NSString stringWithFormat:@"• %@: already installed (%@)", entry[@"name"] ?: ident, have.version]); continue; }
+            NSString *taken = [self installedPackageCovering:entry installed:installed];
+            if (taken) {
+                log([NSString stringWithFormat:@"• %@: skipped, this jailbreak already has %@ for that job (installing it would replace it)", entry[@"name"] ?: ident, taken]);
+                continue;
+            }
             NSString *deb = sameJailbreak ? entry[@"deb"] : nil;
             NSString *debPath = [deb isKindOfClass:NSString.class] ? [folder stringByAppendingPathComponent:deb] : nil;
             [lineIds addObject:ident];
