@@ -826,6 +826,44 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
                 log([NSString stringWithFormat:@"• %@: from your sources", entry[@"name"] ?: ident]);
             }
         }
+        // Dependencies that are neither installed here nor in the backup (e.g. jailbreak packages such as
+        // com.roothide.patchloader that a fresh jailbreak doesn't have yet) come from your sources.
+        if (lines.count) {
+            NSMutableSet *have = [NSMutableSet setWithArray:lineIds];
+            for (RWPackage *p in installed.allValues) {
+                [have addObject:p.identifier];
+                for (NSString *prov in [p.fields[@"Provides"] componentsSeparatedByString:@","]) {
+                    NSString *n = prov;
+                    NSRange r = [n rangeOfString:@"("];
+                    if (r.location != NSNotFound) n = [n substringToIndex:r.location];
+                    n = [n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+                    if (n.length) [have addObject:n];
+                }
+            }
+            NSCharacterSet *badChars = [[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz0123456789.+-"] invertedSet];
+            NSMutableArray *extra = [NSMutableArray array];
+            for (NSDictionary *entry in manifest[@"packages"]) {
+                if (![entry isKindOfClass:NSDictionary.class] || ![lineIds containsObject:entry[@"id"]]) continue;
+                for (NSString *group in entry[@"depends"]) {
+                    if (![group isKindOfClass:NSString.class]) continue;
+                    NSMutableArray *alts = [NSMutableArray array];
+                    BOOL ok = NO;
+                    for (NSString *a in [group componentsSeparatedByString:@"|"]) {
+                        NSString *n = [a stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+                        if (!n.length) continue;
+                        [alts addObject:n];
+                        if ([have containsObject:n]) ok = YES;
+                    }
+                    if (ok || !alts.count) continue;
+                    NSString *want = alts.firstObject;
+                    if ([want rangeOfCharacterFromSet:badChars].location != NSNotFound) continue;
+                    [have addObject:want];
+                    [extra addObject:want];
+                    log([NSString stringWithFormat:@"• %@: needed by %@, not installed and not in the backup, so it comes from your sources", want, entry[@"name"] ?: entry[@"id"]]);
+                }
+            }
+            for (NSString *x in extra) { [lines insertObject:x atIndex:0]; [lineIds insertObject:x atIndex:0]; }
+        }
         if (lines.count) {
             NSArray *ordered = [self dependencyOrder:lines ids:lineIds manifest:manifest];
             [[[ordered componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:[folder stringByAppendingPathComponent:@"install.txt"]
