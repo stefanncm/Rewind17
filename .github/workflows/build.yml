@@ -9,12 +9,25 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Intel Mac: Apple-silicon (arm64) Mac runners are often queued for a long time
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build tools
-        run: brew install ldid make xz dpkg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"          # don't update Homebrew itself first (that was the slow part)
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+        run: |
+          missing=""
+          command -v ldid >/dev/null || missing="$missing ldid"
+          command -v gmake >/dev/null || missing="$missing make"
+          command -v xz >/dev/null || missing="$missing xz"
+          command -v dpkg-deb >/dev/null || missing="$missing dpkg"
+          echo "missing:$missing"
+          [ -z "$missing" ] || brew install $missing
 
       - name: Install Theos (RootHide fork + official) and the iOS SDK
         run: |
