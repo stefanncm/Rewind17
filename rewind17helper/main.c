@@ -622,12 +622,62 @@ static int cmd_reboot(void) {
     return 5;
 }
 
+// Copies everything this process prints to a log file too, through a small child process.
+// If the app reading our output goes away, the copy into the file goes on.
+static pid_t gTeePid = 0;
+static int start_log_copy(const char *logPath) {
+    const char *prefix = "/var/mobile/Documents/Rewind17/Logs/";
+    if (strncmp(logPath, prefix, strlen(prefix)) != 0 || strstr(logPath, "..") || !ends_with(logPath, ".log") ||
+        strchr(logPath + strlen(prefix), '/')) return -1;
+    mkdirs("/var/mobile/Documents/Rewind17/Logs", 0755);
+    chown("/var/mobile/Documents/Rewind17/Logs", MOBILE_UID, MOBILE_GID);
+    int logfd = open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+    if (logfd < 0) return -1;
+    fchown(logfd, MOBILE_UID, MOBILE_GID);
+    int fds[2];
+    if (pipe(fds) != 0) { close(logfd); return -1; }
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) { close(logfd); close(fds[0]); close(fds[1]); return -1; }
+    if (pid == 0) {
+        close(fds[1]);
+        char buf[8192];
+        ssize_t n;
+        int toApp = 1;
+        while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+            if (write(logfd, buf, (size_t)n) < 0) {}
+            if (toApp && write(STDOUT_FILENO, buf, (size_t)n) < 0) toApp = 0;   // app gone: keep logging
+        }
+        _exit(0);
+    }
+    close(fds[0]);
+    close(logfd);
+    dup2(fds[1], STDOUT_FILENO);
+    dup2(fds[1], STDERR_FILENO);
+    close(fds[1]);
+    gTeePid = pid;
+    return 0;
+}
+
+static void end_log_copy(void) {
+    if (!gTeePid) return;
+    fflush(stdout); fflush(stderr);
+    close(STDOUT_FILENO); close(STDERR_FILENO);
+    int st;
+    waitpid(gTeePid, &st, 0);
+    gTeePid = 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 2) return 2;
     setgid(0);
     setuid(0);
     if (getuid() != 0) { fprintf(stderr, "not root (is the helper setuid? reinstall Rewind17)\n"); return 3; }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    // keep going when the app that started us is closed (e.g. a tweak restarts SpringBoard)
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
 
     char self[1024];
     uint32_t len = sizeof(self);
@@ -649,7 +699,19 @@ int main(int argc, char *argv[]) {
     const char *cmd = argv[1];
     if (!strcmp(cmd, "reboot") || !strcmp(cmd, "userspace")) return cmd_reboot();
     if (!strcmp(cmd, "repack") && argc == 4) return cmd_repack(argv[2], argv[3]);
-    if (!strcmp(cmd, "install") && argc == 3) return cmd_install(argv[2]);
+    if (!strcmp(cmd, "install") && (argc == 3 || argc == 4)) {
+        if (argc == 4 && start_log_copy(argv[3]) != 0) fprintf(stderr, "can't write the log file\n");
+        // mark the work folder as in use, so the app doesn't clean it up while we run
+        char mark[PATH_MAX];
+        snprintf(mark, sizeof(mark), "%s/.running", argv[2]);
+        int ok = valid_work_dir(argv[2]);
+        if (ok) { int fd = open(mark, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd >= 0) { fchown(fd, MOBILE_UID, MOBILE_GID); close(fd); } }
+        int rc = cmd_install(argv[2]);
+        printf("== Install step finished (code %d) ==\n", rc);
+        if (ok) unlink(mark);
+        end_log_copy();
+        return rc;
+    }
     if (!strcmp(cmd, "sources") && argc == 3) return cmd_sources(argv[2]);
     if (!strcmp(cmd, "prefs") && argc == 4) return cmd_prefs(argv[2], argv[3]);
     if (!strcmp(cmd, "cfprefsd") && argc == 2) return cmd_cfprefsd();

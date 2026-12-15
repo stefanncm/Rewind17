@@ -61,6 +61,34 @@ static void RWAskUserspaceReboot(UIViewController *vc, NSString *title, NSString
 }
 @end
 
+#pragma mark - Saved log viewer
+
+@interface RWLogViewController : UIViewController
+@property (nonatomic, copy) NSString *path;
+@end
+
+@implementation RWLogViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.path.lastPathComponent.stringByDeletingPathExtension;
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    UITextView *t = [[UITextView alloc] initWithFrame:self.view.bounds];
+    t.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    t.editable = NO;
+    t.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    t.textContainerInset = UIEdgeInsetsMake(12, 10, 24, 10);
+    t.text = [NSString stringWithContentsOfFile:self.path encoding:NSUTF8StringEncoding error:nil] ?: @"(empty)";
+    [self.view addSubview:t];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction target:self action:@selector(share:)];
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+}
+- (void)share:(UIBarButtonItem *)item {
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:self.path]] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem = item;
+    [self presentViewController:share animated:YES completion:nil];
+}
+@end
+
 #pragma mark - Progress log
 
 typedef void (^RWFinish)(BOOL ok, NSString *message, NSString *path);
@@ -231,9 +259,12 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     BOOL debs = [RWDefaults() boolForKey:@"includeDebs"], prefs = [RWDefaults() boolForKey:@"includePrefs"], sources = [RWDefaults() boolForKey:@"includeSources"];
     RWProgressController *p = [RWProgressController new];
     p.title = @"Backing Up";
-    p.work = ^(RWLog log, RWFinish finish) {
+    p.work = ^(RWLog ui, RWFinish finish) {
+        NSString *logPath = [RWCore startLog:@"backup"];
+        RWLog log = [RWCore loggerWritingTo:logPath ui:ui];
         NSString *err = nil;
         NSString *zip = [RWCore backupPackages:sel dependencies:deps includeDebs:debs includePrefs:prefs includeSources:sources log:log error:&err];
+        [RWCore loggerWritingTo:logPath ui:nil](zip ? @"\n✓ Done." : [NSString stringWithFormat:@"\n✗ %@", err ?: @"Failed."]);
         finish(zip != nil, err, zip);
     };
     p.onFinish = ^(RWProgressController *vc, BOOL ok, NSString *message, NSString *path) {
@@ -535,10 +566,15 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     BOOL prefs = _doPrefs, sources = _doSources;
     RWProgressController *p = [RWProgressController new];
     p.title = @"Restoring";
-    p.work = ^(RWLog log, RWFinish finish) {
+    NSString *zipName = self.zipPath.lastPathComponent;
+    p.work = ^(RWLog ui, RWFinish finish) {
+        NSString *logPath = [RWCore startLog:@"restore"];
+        RWLog log = [RWCore loggerWritingTo:logPath ui:ui];
+        log([NSString stringWithFormat:@"Backup: %@", zipName]);
         NSString *err = nil;
         BOOL ok = [RWCore restoreFromFolder:folder manifest:manifest packages:ids prefs:prefs sources:sources log:log error:&err];
         [RWCore cleanWorkDir];
+        [RWCore loggerWritingTo:logPath ui:nil](ok ? @"\n✓ Done." : [NSString stringWithFormat:@"\n✗ %@", err ?: @"Failed."]);
         finish(ok, err, nil);
     };
     p.onFinish = ^(RWProgressController *vc, BOOL ok, NSString *message, NSString *path) {
@@ -566,6 +602,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 
 @implementation RWHomeController {
     NSArray<RWBackupInfo *> *_backups;
+    NSArray<NSString *> *_logs;
 }
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
 - (void)viewDidLoad {
@@ -587,22 +624,27 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 - (void)pulled { [self reload]; [self.refreshControl endRefreshing]; }
 - (void)reload {
     _backups = [RWCore savedBackups];
+    _logs = [RWCore savedLogs];
     [self.tableView reloadData];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _backups.count ? 4 : 3; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _backups.count ? 5 : 4; }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     if (s == 2) return MAX((NSInteger)_backups.count, 1);
+    if (s == 3) return MAX((NSInteger)_logs.count, 1);
     return 1;
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
-    return s == 0 ? @"Back Up" : s == 1 ? @"Restore" : s == 2 ? @"Saved Backups" : nil;
+    return s == 0 ? @"Back Up" : s == 1 ? @"Restore" : s == 2 ? @"Saved Backups" : s == 3 ? @"Logs" : nil;
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     if (s == 0) return @"Pick tweaks; their dependencies, preferences and your Sileo sources go into one dated .zip.";
     if (s == 1) return @"Pick a Rewind17 .zip from Files, iCloud Drive or anywhere else.";
     if (s == 2) return [NSString stringWithFormat:@"Stored in %@. Swipe a backup to share or delete it.", [RWCore backupsDir]];
-    return [NSString stringWithFormat:@"Rewind17 %@ by stefanncm\n%@ • iOS %@ • %@", RW_VERSION, [RWCore jailbreakType],
-            UIDevice.currentDevice.systemVersion, [RWCore packageArchitecture]];
+    NSString *about = [NSString stringWithFormat:@"Rewind17 %@ by stefanncm\n%@ • iOS %@ • %@", RW_VERSION, [RWCore jailbreakType],
+                       UIDevice.currentDevice.systemVersion, [RWCore packageArchitecture]];
+    NSString *logs = [NSString stringWithFormat:@"Every backup and restore is logged to %@ as it runs, also if Rewind17 gets closed meanwhile. The 30 newest are kept.", [RWCore logsDir]];
+    if (s == 3) return _backups.count ? logs : [NSString stringWithFormat:@"%@\n\n%@", logs, about];
+    return about;
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
@@ -630,6 +672,20 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
             : [NSString stringWithFormat:@"%@ • not a Rewind17 backup", b.path.lastPathComponent];
         c.imageView.image = [UIImage systemImageNamed:@"archivebox"];
         c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (ip.section == 3) {
+        if (!_logs.count) {
+            c.textLabel.text = @"No logs yet";
+            c.textLabel.textColor = UIColor.secondaryLabelColor;
+            c.selectionStyle = UITableViewCellSelectionStyleNone;
+            return c;
+        }
+        NSString *path = _logs[ip.row];
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+        NSString *name = path.lastPathComponent.stringByDeletingPathExtension;
+        c.textLabel.text = [name hasPrefix:@"restore"] ? @"Restore" : [name hasPrefix:@"backup"] ? @"Backup" : name;
+        c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@", [RWCore dateString:attrs.fileModificationDate], [RWCore sizeString:attrs.fileSize]];
+        c.imageView.image = [UIImage systemImageNamed:@"doc.text"];
+        c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
         c.textLabel.text = @"Delete All Backups";
         c.textLabel.textColor = UIColor.systemRedColor;
@@ -654,7 +710,11 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         sheet.popoverPresentationController.sourceView = cell;
         [self presentViewController:sheet animated:YES completion:nil];
-    } else if (ip.section == 3) {
+    } else if (ip.section == 3 && _logs.count) {
+        RWLogViewController *v = [RWLogViewController new];
+        v.path = _logs[ip.row];
+        [self.navigationController pushViewController:v animated:YES];
+    } else if (ip.section == 4) {
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Delete All Backups"
             message:[NSString stringWithFormat:@"Delete all %lu backups in %@? This can't be undone.", (unsigned long)_backups.count, [RWCore backupsDir]]
             preferredStyle:UIAlertControllerStyleAlert];
@@ -678,6 +738,19 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     [self presentViewController:a animated:YES completion:nil];
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == 3 && _logs.count) {
+        NSString *path = _logs[ip.row];
+        UIContextualAction *del = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Delete"
+            handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) {
+                [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+                done(YES);
+                [self reload];
+            }];
+        UIContextualAction *share = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"Share"
+            handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) { done(YES); RWShare(self, path, [tv cellForRowAtIndexPath:ip]); }];
+        share.backgroundColor = UIColor.systemBlueColor;
+        return [UISwipeActionsConfiguration configurationWithActions:@[del, share]];
+    }
     if (ip.section != 2 || !_backups.count) return nil;
     RWBackupInfo *b = _backups[ip.row];
     UIContextualAction *del = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Delete"

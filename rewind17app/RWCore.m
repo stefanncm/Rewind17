@@ -45,6 +45,18 @@ extern char **environ;
 
 #pragma mark - Core
 
+static NSString *gLogPath = nil;   // log file of the running job
+static BOOL gLogPaused = NO;       // the helper writes the file itself meanwhile
+
+static void RWAppendToLog(NSString *line) {
+    if (!gLogPath || gLogPaused) return;
+    NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
+    if (!h) return;
+    [h seekToEndOfFile];
+    [h writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+    [h closeFile];
+}
+
 @implementation RWCore
 
 + (NSString *)jbroot {
@@ -378,6 +390,49 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
     return [fm copyItemAtPath:path toPath:dest error:nil] ? dest : nil;
 }
 
+#pragma mark Logs
+
++ (NSString *)logsDir { return @"/var/mobile/Documents/Rewind17/Logs"; }
+
++ (NSString *)startLog:(NSString *)kind {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:[self logsDir] withIntermediateDirectories:YES attributes:nil error:nil];
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    f.dateFormat = @"yyyy-MM-dd_HH-mm-ss";
+    NSString *path = [[self logsDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@.log", kind, [f stringFromDate:[NSDate date]]]];
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    NSString *head = [NSString stringWithFormat:@"Rewind17 %@ • %@ • iOS %ld.%ld.%ld • %@\n\n", RW_VERSION, kind, (long)v.majorVersion,
+                      (long)v.minorVersion, (long)v.patchVersion, [self jailbreakType]];
+    [head writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    gLogPath = path;
+    gLogPaused = NO;
+    // keep the 30 newest
+    NSArray *all = [self savedLogs];
+    for (NSUInteger i = 30; i < all.count; i++) [fm removeItemAtPath:all[i] error:nil];
+    return path;
+}
+
++ (RWLog)loggerWritingTo:(NSString *)path ui:(RWLog)ui {
+    return ^(NSString *line) {
+        RWAppendToLog(line);
+        if (ui) ui(line);
+    };
+}
+
++ (NSArray<NSString *> *)savedLogs {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *f in [fm contentsOfDirectoryAtPath:[self logsDir] error:nil])
+        if ([f hasSuffix:@".log"]) [out addObject:[[self logsDir] stringByAppendingPathComponent:f]];
+    [out sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSDate *da = [fm attributesOfItemAtPath:a error:nil].fileModificationDate ?: NSDate.distantPast;
+        NSDate *db = [fm attributesOfItemAtPath:b error:nil].fileModificationDate ?: NSDate.distantPast;
+        return [db compare:da];
+    }];
+    return out;
+}
+
 #pragma mark Helper
 
 + (int)runHelper:(NSArray<NSString *> *)args log:(nullable RWLog)log {
@@ -399,8 +454,13 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
     posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&fa, fds[0]);
     posix_spawn_file_actions_addclose(&fa, fds[1]);
+    // own session, so it isn't tied to the app's terminal session if the app is closed
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
     pid_t pid = 0;
-    int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+    int err = posix_spawn(&pid, argv[0], &fa, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&fa);
     close(fds[1]);
     for (NSUInteger i = 0; i < all.count; i++) free(argv[i]);
@@ -704,8 +764,13 @@ static NSString *RWControlFrom(RWPackage *p) {
 
 + (void)cleanWorkDir {
     NSFileManager *fm = NSFileManager.defaultManager;
-    for (NSString *f in [fm contentsOfDirectoryAtPath:[self workDir] error:nil])
-        [fm removeItemAtPath:[[self workDir] stringByAppendingPathComponent:f] error:nil];
+    for (NSString *f in [fm contentsOfDirectoryAtPath:[self workDir] error:nil]) {
+        NSString *dir = [[self workDir] stringByAppendingPathComponent:f];
+        // an install may still be running after the app was closed: keep its folder for 2 hours
+        NSDate *mark = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:@".running"] error:nil].fileModificationDate;
+        if (mark && -mark.timeIntervalSinceNow < 2 * 3600) continue;
+        [fm removeItemAtPath:dir error:nil];
+    }
 }
 
 + (nullable NSString *)unpackZip:(NSString *)zipPath error:(NSString **)error {
@@ -937,10 +1002,13 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
             [[[ordered componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:[folder stringByAppendingPathComponent:@"install.txt"]
                                                                                      atomically:YES encoding:NSUTF8StringEncoding error:nil];
             __block NSString *notInstalled = nil;
-            int rc = [self runHelper:@[@"install", folder] log:^(NSString *line) {
+            NSArray *args = gLogPath ? @[@"install", folder, gLogPath] : @[@"install", folder];
+            gLogPaused = gLogPath != nil;          // the helper copies its output into the log file
+            int rc = [self runHelper:args log:^(NSString *line) {
                 if ([line hasPrefix:@"Not installed ("]) notInstalled = line;
                 log(line);
             }];
+            gLogPaused = NO;
             if (rc != 0) [problems addObject:notInstalled ?: [NSString stringWithFormat:@"package install (%d)", rc]];
         } else {
             log(@"Nothing to install.");

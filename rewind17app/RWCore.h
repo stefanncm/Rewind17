@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.2.1"
+#define RW_VERSION @"1.2.2"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
@@ -78,6 +78,12 @@ typedef void (^RWLog)(NSString *line);
                       log:(RWLog)log
                     error:(NSString *_Nullable *_Nullable)error;
 + (void)cleanWorkDir;
+
+// Logs: every backup and restore is saved to Logs/<kind>-<date>.log as it runs
++ (NSString *)logsDir;
++ (NSString *)startLog:(NSString *)kind;            // creates the file, returns its path
++ (RWLog)loggerWritingTo:(NSString *)path ui:(RWLog)ui;
++ (NSArray<NSString *> *)savedLogs;                 // newest first
 
 // Helper
 + (int)runHelper:(NSArray<NSString *> *)args log:(nullable RWLog)log;
