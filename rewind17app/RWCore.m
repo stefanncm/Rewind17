@@ -125,14 +125,35 @@ static BOOL RWIsBaseId(NSString *ident) {
     return NO;
 }
 
-// Packages that must never be copied to another device: the per-device firmware package,
-// virtual cy+/gsc. names, and essential system packages every jailbreak already has.
+// Packages a fresh Dopamine RootHide install already has (its bootstrap). A dependency on one of
+// these is not backed up; every other dependency an installed tweak needs is.
+static NSSet<NSString *> *RWDefaultPackages(void) {
+    static NSSet *set;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        set = [NSSet setWithArray:@[
+        @"com.roothide.manager", @"org.coolstar.sileo", @"dopamine-basebin-link", @"libkrw0-dopamine", @"zsh",
+        @"libssl3", @"ncurses-term", @"procursus-keyring", @"profile.d", @"sed", @"shell-cmds", @"shshd",
+        @"snaputil", @"sudo", @"system-cmds", @"tar", @"uikittools", @"vi", @"libpam-modules", @"libpam2",
+        @"libpcre1", @"libpcre2-8-0", @"libreadline8", @"libtasn1-6", @"libunistring5", @"libxxhash0", @"libz-ng2",
+        @"libzstd1", @"ncurses-bin", @"libgcrypt20", @"libgmp10", @"libgnutls30", @"libgpg-error0", @"libhogweed6",
+        @"libidn2-0", @"libintl8", @"libiosexec1", @"libkrw0", @"liblz4-1", @"liblzma5", @"libmd0", @"libncursesw6",
+        @"libnettle8", @"libnpth0", @"libp11-kit0", @"dpkg", @"essential", @"file-cmds", @"findutils", @"gpgv",
+        @"grep", @"havoc-keyring", @"launchctl", @"libapt-pkg6.0", @"libassuan0", @"libcrypt2", @"libdimentio0",
+        @"libedit0", @"libffi8", @"apt", @"base", @"bash", @"ca-certificates", @"chariz-keyring", @"coreutils",
+        @"darwintools", @"dash", @"debianutils", @"diffutils", @"diskdev-cmds", @"libbrotli1", @"libplist3", @"ldid",
+        @"roothide"
+        ]];
+    });
+    return set;
+}
+
+// Never copied to another device: the default packages above, the per-device firmware package,
+// and virtual cy+ / gsc. names.
 static BOOL RWNeverBackUp(RWPackage *p) {
     NSString *ident = p.identifier;
     if ([ident isEqualToString:@"firmware"] || [ident hasPrefix:@"cy+"] || [ident hasPrefix:@"gsc."]) return YES;
-    if ([[p.fields[@"Essential"] lowercaseString] isEqualToString:@"yes"]) return YES;
-    if ([[p.fields[@"Priority"] lowercaseString] isEqualToString:@"required"]) return YES;
-    return NO;
+    return [RWDefaultPackages() containsObject:ident];
 }
 
 static NSSet<NSString *> *RWAutoInstalled(void) {
@@ -567,7 +588,7 @@ static NSString *RWControlFrom(RWPackage *p) {
                 }
             }
         } else {
-            log([NSString stringWithFormat:@"• %@ %@%@", p.name, p.version, RWNeverBackUp(p) ? @" (system package, name only)" : @""]);
+            log([NSString stringWithFormat:@"• %@ %@%@", p.name, p.version, RWNeverBackUp(p) ? @" (comes with Dopamine, name only)" : @""]);
         }
         [entries addObject:entry];
     }
@@ -606,7 +627,7 @@ static NSString *RWControlFrom(RWPackage *p) {
         if (gaps.count)
             log([NSString stringWithFormat:@"Not in this backup, so a restore will need your sources for: %@", [gaps componentsJoinedByString:@"; "]]);
         else
-            log(includeDebs ? @"Every dependency is in this backup: a restore needs no sources."
+            log(includeDebs ? @"Every dependency is in this backup (apart from what a fresh Dopamine comes with): a restore needs no sources."
                             : @"Every dependency is listed (without .deb files a restore downloads them from your sources).");
     }
 
