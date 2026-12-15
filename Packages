@@ -78,3 +78,43 @@ Icon: https://stefanncm.github.io/Rewind17/icon.png
 Name: Rewind17
 Sileodepiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.json
 
+Package: com.stefanncm.rewind17
+Version: 1.1.0
+Architecture: iphoneos-arm64e
+Maintainer: stefanncm
+Installed-Size: 676
+Depends: firmware (>= 15.0), dpkg, apt
+Filename: debs/com.stefanncm.rewind17_1.1.0_iphoneos-arm64e.deb
+Size: 131070
+MD5sum: 537163fd634e58661e6d0a19bc29b95a
+SHA1: 5a62f47e4520d3829196ec17ddb792e1b5af0831
+SHA256: fe48ea294461865b59dd23ab038d1bba40a81a90ff944668c907386e4ed9223d
+Section: Utilities
+Homepage: https://github.com/stefanncm/Rewind17
+Description: Back up your tweaks with their dependencies, .deb files, preferences and Sileo sources into one dated zip, and restore them later (even offline). For Dopamine RootHide and rootless, iOS 15-17.
+Author: stefanncm
+Depiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.html
+Icon: https://stefanncm.github.io/Rewind17/icon.png
+Name: Rewind17
+Sileodepiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.json
+
+Package: com.stefanncm.rewind17
+Version: 1.1.0
+Architecture: iphoneos-arm64
+Maintainer: stefanncm
+Installed-Size: 676
+Depends: firmware (>= 15.0), dpkg, apt
+Filename: debs/com.stefanncm.rewind17_1.1.0_iphoneos-arm64.deb
+Size: 130970
+MD5sum: 1fc13a20fe9d706efc48a5e8731326f2
+SHA1: 9171ebab95d8ce1c097da3ff50d5299edb5df683
+SHA256: 6fb14b68efe4b5fbc3aa575fe0e19adfa902e7b726c28ef8b564fda64bdeb930
+Section: Utilities
+Homepage: https://github.com/stefanncm/Rewind17
+Description: Back up your tweaks with their dependencies, .deb files, preferences and Sileo sources into one dated zip, and restore them later (even offline). For Dopamine RootHide and rootless, iOS 15-17.
+Author: stefanncm
+Depiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.html
+Icon: https://stefanncm.github.io/Rewind17/icon.png
+Name: Rewind17
+Sileodepiction: https://stefanncm.github.io/Rewind17/depictions/rewind17.json
+
