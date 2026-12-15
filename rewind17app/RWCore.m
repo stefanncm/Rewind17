@@ -894,6 +894,19 @@ static NSSet<NSString *> *RWNames(NSString *field) {
     return out;
 }
 
+// What the backup's packages provide: provided name -> package id (Provides from the manifest,
+// plus the tweak loaders' "mobilesubstrate" for backups made before 1.2.3).
+static NSDictionary<NSString *, NSString *> *RWBackupProviders(NSDictionary *manifest, NSArray<NSString *> *ids) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSSet *loaders = [NSSet setWithArray:@[@"ellekit", @"org.coolstar.libhooker", @"com.ex.substitute", @"science.xnu.substitute"]];
+    for (NSDictionary *e in manifest[@"packages"]) {
+        if (![e isKindOfClass:NSDictionary.class] || ![ids containsObject:e[@"id"]]) continue;
+        for (NSString *n in RWNames([e[@"provides"] isKindOfClass:NSString.class] ? e[@"provides"] : @"")) if (!out[n]) out[n] = e[@"id"];
+        if ([loaders containsObject:e[@"id"]] && !out[@"mobilesubstrate"]) out[@"mobilesubstrate"] = e[@"id"];
+    }
+    return out;
+}
+
 // If an installed package already does what this backup package does (the tweak loader, or anything
 // providing the same thing), returns that package's name: restoring would make apt replace it.
 + (nullable NSString *)installedPackageCovering:(NSDictionary *)entry installed:(NSDictionary<NSString *, RWPackage *> *)installed {
@@ -932,6 +945,13 @@ static NSSet<NSString *> *RWNames(NSString *field) {
     }
     NSMutableDictionary *lineOf = [NSMutableDictionary dictionary];
     for (NSUInteger i = 0; i < ids.count && i < lines.count; i++) lineOf[ids[i]] = lines[i];
+    // a dependency on something provided (mobilesubstrate) means: install its provider (ElleKit) first
+    NSDictionary *providers = RWBackupProviders(manifest, ids);
+    for (NSString *ident in deps.allKeys) {
+        NSMutableArray *mapped = [NSMutableArray array];
+        for (NSString *d in deps[ident]) [mapped addObject:(lineOf[d] || !providers[d]) ? d : providers[d]];
+        deps[ident] = mapped;
+    }
     NSMutableArray *out = [NSMutableArray array];
     NSMutableSet *done = [NSMutableSet set], *visiting = [NSMutableSet set];
     __block void (^visit)(NSString *);
@@ -1006,6 +1026,7 @@ static NSSet<NSString *> *RWNames(NSString *field) {
         // com.roothide.patchloader that a fresh jailbreak doesn't have yet) come from your sources.
         if (lines.count) {
             NSMutableSet *have = [NSMutableSet setWithArray:lineIds];
+            [have addObjectsFromArray:RWBackupProviders(manifest, lineIds).allKeys];   // e.g. mobilesubstrate <- ellekit
             for (RWPackage *p in installed.allValues) {
                 [have addObject:p.identifier];
                 for (NSString *prov in [p.fields[@"Provides"] componentsSeparatedByString:@","]) {

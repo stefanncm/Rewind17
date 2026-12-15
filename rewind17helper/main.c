@@ -292,6 +292,23 @@ static void note_unmet(const char *line) {
         }
         return;
     }
+    // "E: Package 'com.foo.bar' has no installation candidate": only a virtual name, or no source has it
+    const char *pk = "E: Package '";
+    if (strncmp(line, pk, strlen(pk)) == 0 && strstr(line, "' has no installation candidate") && gUnmetCount < MAX_UNMET) {
+        char name[128];
+        const char *start = line + strlen(pk), *end = strchr(start, '\'');
+        size_t n = end ? (size_t)(end - start) : 0;
+        if (n > 0 && n < sizeof(name)) {
+            memcpy(name, start, n);
+            name[n] = 0;
+            if (valid_pkg(name)) {
+                snprintf(gUnmetName[gUnmetCount], sizeof(gUnmetName[0]), "%s", name);
+                snprintf(gUnmetWhy[gUnmetCount], sizeof(gUnmetWhy[0]), "no installation candidate (nothing installable provides it)");
+                gUnmetCount++;
+            }
+        }
+        return;
+    }
     // " com.foo.bar : Depends: x (>= 1) but it is not installable"
     if (line[0] != ' ' || line[1] == ' ' || gUnmetCount >= MAX_UNMET) return;
     const char *sep = strstr(line, " : ");
@@ -383,6 +400,64 @@ static void dpkg_configure_pending(void) {
     run(dpkg, cfg);
 }
 
+#define BAD_LEN PATH_MAX
+#define ERR_LEN 1024
+static char gBad[BAD_LEN], gLastErr[ERR_LEN];
+static char *bad_list_buf(void) { return gBad; }
+static char *last_err_buf(void) { return gLastErr; }
+
+static void set_reason(char **reason, size_t k, const char *label, const char *why) {
+    free(reason[k]);
+    reason[k] = strdup(why);
+    printf("NOT INSTALLED %s: %s\n", label, why);
+}
+
+// Why the last apt run failed for this package, in words.
+static const char *failure_reason(const char *label) {
+    static char buf[1300];
+    const char *why = unmet_reason(label);
+    if (why) return why;
+    if (gRemoved[0]) { snprintf(buf, sizeof(buf), "skipped, it would replace installed package(s): %s", gRemoved); return buf; }
+    return gLastErr[0] ? gLastErr : "apt-get failed";
+}
+
+// apt-get install of every active item; packages apt says it can't install are dropped (with the
+// reason) and the rest is tried again together. Returns 0 when the remaining ones were installed.
+static int install_rounds(const char *aptget, const char **opts, size_t no, const char *listsOpt, char **item, char **label,
+                          size_t items, int *active, char **reason, int *badRetries, char **argv) {
+    int rc = -1;
+    for (int round = 0; round < 12; round++) {
+        size_t n = 0, count = 0;
+        argv[n++] = (char *)aptget;
+        for (size_t i = 0; i < no; i++) argv[n++] = (char *)opts[i];
+        if (listsOpt[0]) { argv[n++] = "-o"; argv[n++] = (char *)listsOpt; }
+        argv[n++] = "install";
+        for (size_t i = 0; i < items; i++) if (active[i]) { argv[n++] = item[i]; count++; }
+        argv[n] = NULL;
+        if (!count) return 0;
+        printf("== Installing %zu package(s) ==\n", count); fflush(stdout);
+        rc = run_capture(aptget, argv, gBad, BAD_LEN, gLastErr, ERR_LEN);
+        if (rc == 0) return 0;
+        if (gBad[0] && *badRetries < 3 && remove_bad_list(gBad) == 0) {
+            (*badRetries)++;
+            printf("Removed the damaged source list %s; trying again.\n", gBad);
+            round--;
+            continue;
+        }
+        size_t dropped = 0;
+        for (size_t i = 0; i < items; i++) {
+            const char *why = active[i] ? unmet_reason(label[i]) : NULL;
+            if (why) { active[i] = 0; set_reason(reason, i, label[i], why); dropped++; }
+        }
+        if (!dropped) {
+            if (gRemoved[0]) printf("Some package would replace installed package(s) (%s); finding which one.\n", gRemoved);
+            return rc;
+        }
+        printf("Trying again without %zu package(s) that can't be installed here.\n", dropped);
+    }
+    return rc;
+}
+
 static int cmd_install(const char *workdir) {
     if (!valid_work_dir(workdir)) { fprintf(stderr, "bad arguments\n"); return 2; }
     char listPath[PATH_MAX];
@@ -459,52 +534,18 @@ static int cmd_install(const char *workdir) {
         "--allow-downgrades" };
     size_t no = sizeof(opts) / sizeof(opts[0]);
     char **argv = calloc(no + items + 8, sizeof(char *));
-    char bad[PATH_MAX], lastErr[1024];
 
-    // 1. everything in one apt run; when apt names packages it can't install, drop those
-    //    and run again with the rest (packages that need each other still go in together)
-    int *active = calloc(items, sizeof(int));
+    int *active = calloc(items, sizeof(int));     // still to be installed
+    char **reason = calloc(items, sizeof(char *)); // why it wasn't installed (NULL = installed / pending)
     for (size_t i = 0; i < items; i++) active[i] = 1;
-    size_t failed = 0;
-    char *failedList = calloc(items, 256);
-#define FAIL(k, why) do { \
-        active[k] = 0; failed++; \
-        printf("NOT INSTALLED %s: %s\n", label[k], why); \
-        if (strlen(failedList) + strlen(label[k]) + 3 < items * 256) { if (failedList[0]) strcat(failedList, ", "); strcat(failedList, label[k]); } \
-    } while (0)
+    int badRetries = 0;
 
-    int rc = -1, badRetries = 0;
-    for (int round = 0; round < 12; round++) {
-        size_t n = 0, count = 0;
-        argv[n++] = aptget;
-        for (size_t i = 0; i < no; i++) argv[n++] = (char *)opts[i];
-        if (listsOpt[0]) { argv[n++] = "-o"; argv[n++] = listsOpt; }
-        argv[n++] = "install";
-        for (size_t i = 0; i < items; i++) if (active[i]) { argv[n++] = item[i]; count++; }
-        argv[n] = NULL;
-        if (!count) { rc = 0; break; }
-        printf("== Installing %zu package(s) ==\n", count); fflush(stdout);
-        rc = run_capture(aptget, argv, bad, sizeof(bad), lastErr, sizeof(lastErr));
-        if (rc == 0) break;
-        if (bad[0] && badRetries < 3 && remove_bad_list(bad) == 0) {
-            badRetries++;
-            printf("Removed the damaged source list %s; trying again.\n", bad);
-            round--;
-            continue;
-        }
-        size_t dropped = 0;
-        for (size_t i = 0; i < items; i++) {
-            const char *why = active[i] ? unmet_reason(label[i]) : NULL;
-            if (why) { FAIL(i, why); dropped++; }
-        }
-        if (!dropped) {                            // a different kind of failure: go one at a time
-            if (gRemoved[0]) printf("Some package would replace installed package(s) (%s); finding which one.\n", gRemoved);
-            break;
-        }
-        printf("Trying again without %zu package(s) that can't be installed here.\n", dropped);
-    }
+    // 1. everything in one apt run; apt orders them by their dependencies. When apt names packages
+    //    it can't install, those are dropped and the rest goes in together again.
+    int rc = install_rounds(aptget, opts, no, listsOpt, item, label, items, active, reason, &badRetries, argv);
+    if (rc == 0) for (size_t i = 0; i < items; i++) active[i] = 0;
 
-    // 2. last resort: one at a time, dependencies first
+    // 2. one at a time, in dependency order, for anything else that went wrong
     if (rc != 0) {
         printf("== The combined install failed (code %d); installing the rest one at a time ==\n", rc); fflush(stdout);
         dpkg_configure_pending();
@@ -513,25 +554,43 @@ static int cmd_install(const char *workdir) {
             size_t n = 0;
             argv[n++] = aptget;
             for (size_t i = 0; i < no; i++) argv[n++] = (char *)opts[i];
-            if (listsOpt[0]) { argv[n++] = "-o"; argv[n++] = listsOpt; }
+            if (listsOpt[0]) { argv[n++] = "-o"; argv[n++] = (char *)listsOpt; }
             argv[n++] = "install";
             argv[n++] = item[k];
             argv[n] = NULL;
             printf("-- %s\n", label[k]); fflush(stdout);
-            int r = run_capture(aptget, argv, bad, sizeof(bad), lastErr, sizeof(lastErr));
-            if (r != 0 && bad[0] && remove_bad_list(bad) == 0)
-                r = run_capture(aptget, argv, bad, sizeof(bad), lastErr, sizeof(lastErr));
+            int r = run_capture(aptget, argv, bad_list_buf(), BAD_LEN, last_err_buf(), ERR_LEN);
+            if (r != 0 && bad_list_buf()[0] && remove_bad_list(bad_list_buf()) == 0)
+                r = run_capture(aptget, argv, bad_list_buf(), BAD_LEN, last_err_buf(), ERR_LEN);
+            active[k] = 0;
             if (r != 0) {
-                const char *why = unmet_reason(label[k]);
-                char removeWhy[1200];
-                if (!why && gRemoved[0]) {
-                    snprintf(removeWhy, sizeof(removeWhy), "skipped, it would replace installed package(s): %s", gRemoved);
-                    why = removeWhy;
-                }
-                FAIL(k, why ? why : (lastErr[0] ? lastErr : "apt-get failed"));
+                set_reason(reason, k, label[k], failure_reason(label[k]));
                 dpkg_configure_pending();
             }
         }
+
+        // 3. packages that failed only because they need each other (e.g. a tweak and its add-on)
+        //    get one more try together
+        size_t retry = 0;
+        for (size_t k = 0; k < items; k++)
+            if (reason[k] && strstr(reason[k], "Depends:") && !strstr(reason[k], "firmware")) { active[k] = 1; retry++; }
+        if (retry > 1) {
+            printf("== Trying %zu package(s) that need each other together ==\n", retry); fflush(stdout);
+            int r = install_rounds(aptget, opts, no, listsOpt, item, label, items, active, reason, &badRetries, argv);
+            for (size_t k = 0; k < items; k++) if (active[k]) {
+                if (r == 0) { printf("INSTALLED %s (together with the others)\n", label[k]); free(reason[k]); reason[k] = NULL; }
+                active[k] = 0;
+            }
+        } else {
+            for (size_t k = 0; k < items; k++) active[k] = 0;
+        }
+    }
+
+    size_t failed = 0;
+    char *failedList = calloc(items, 256);
+    for (size_t k = 0; k < items; k++) if (reason[k]) {
+        failed++;
+        if (strlen(failedList) + strlen(label[k]) + 3 < items * 256) { if (failedList[0]) strcat(failedList, ", "); strcat(failedList, label[k]); }
     }
     printf("== Installed %zu of %zu package(s) ==\n", items - failed, items);
     if (failed) printf("Not installed (%zu): %s\n", failed, failedList);
