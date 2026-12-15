@@ -930,6 +930,20 @@ static NSDictionary<NSString *, NSString *> *RWBackupProviders(NSDictionary *man
     return nil;
 }
 
+// Writes every key of a backed-up plist into a preferences domain of the mobile user through cfprefsd,
+// then checks that the values arrived. Returns NO (so the file is copied instead) if anything is off.
++ (BOOL)setPreferences:(NSDictionary *)values domain:(NSString *)domain {
+    if (![values isKindOfClass:NSDictionary.class] || !domain.length) return NO;
+    CFStringRef d = (__bridge CFStringRef)domain;
+    if (values.count) CFPreferencesSetMultiple((__bridge CFDictionaryRef)values, NULL, d, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (!CFPreferencesSynchronize(d, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) return NO;
+    for (NSString *key in values) {
+        id now = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, d, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+        if (![now isEqual:values[key]]) return NO;
+    }
+    return YES;
+}
+
 // Install lines sorted so every package comes after the packages it depends on (as recorded in the backup).
 + (NSArray<NSString *> *)dependencyOrder:(NSArray<NSString *> *)lines ids:(NSArray<NSString *> *)ids manifest:(NSDictionary *)manifest {
     NSMutableDictionary<NSString *, NSArray *> *deps = [NSMutableDictionary dictionary];
@@ -1080,16 +1094,40 @@ static NSDictionary<NSString *, NSString *> *RWBackupProviders(NSDictionary *man
     }
 
     // 3. preferences
+    //    Normal Preferences folder: handed to cfprefsd through the preferences API, so it takes them
+    //    in while running (force-quitting cfprefsd can make SpringBoard respring).
+    //    Jailbreak Preferences folder: plain file copy.
     if (prefs && [manifest[@"prefs"] count]) {
         log(@"— Preferences —");
-        for (NSString *loc in @[@"jbroot", @"real"]) {
-            NSString *dir = [[folder stringByAppendingPathComponent:@"prefs"] stringByAppendingPathComponent:loc];
-            if (![fm contentsOfDirectoryAtPath:dir error:nil].count) continue;
-            if ([loc isEqualToString:@"jbroot"] && ![self jbroot].length) continue;
-            int rc = [self runHelper:@[@"prefs", dir, loc] log:log];
+        NSString *jbDir = [[folder stringByAppendingPathComponent:@"prefs"] stringByAppendingPathComponent:@"jbroot"];
+        if ([self jbroot].length && [fm contentsOfDirectoryAtPath:jbDir error:nil].count) {
+            int rc = [self runHelper:@[@"prefs", jbDir, @"jbroot"] log:log];
             if (rc != 0) [problems addObject:[NSString stringWithFormat:@"preferences (%d)", rc]];
         }
-        [self runHelper:@[@"cfprefsd"] log:log];
+        NSString *realDir = [[folder stringByAppendingPathComponent:@"prefs"] stringByAppendingPathComponent:@"real"];
+        NSString *fallbackDir = [[folder stringByAppendingPathComponent:@"prefs"] stringByAppendingPathComponent:@"real-files"];
+        int viaCf = 0, viaFile = 0;
+        for (NSString *f in [fm contentsOfDirectoryAtPath:realDir error:nil]) {
+            if (![f hasSuffix:@".plist"] || [f hasPrefix:@"com.apple."]) continue;
+            NSString *domain = f.stringByDeletingPathExtension;
+            NSString *src = [realDir stringByAppendingPathComponent:f];
+            NSDictionary *values = [NSDictionary dictionaryWithContentsOfFile:src];
+            if ([self setPreferences:values domain:domain]) {
+                viaCf++;
+                log([NSString stringWithFormat:@"restored %@ (through cfprefsd)", f]);
+            } else {
+                // couldn't go through cfprefsd: copy the file instead
+                [fm createDirectoryAtPath:fallbackDir withIntermediateDirectories:YES attributes:nil error:nil];
+                [fm copyItemAtPath:src toPath:[fallbackDir stringByAppendingPathComponent:f] error:nil];
+                viaFile++;
+            }
+        }
+        if (viaFile) {
+            int rc = [self runHelper:@[@"prefs", fallbackDir, @"real"] log:log];
+            if (rc != 0) [problems addObject:[NSString stringWithFormat:@"preferences (%d)", rc]];
+        }
+        if (viaCf || viaFile)
+            log([NSString stringWithFormat:@"%d preference file(s) restored through cfprefsd, %d copied as files.", viaCf, viaFile]);
     }
 
     if (problems.count) {
