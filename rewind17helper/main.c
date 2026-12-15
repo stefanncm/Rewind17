@@ -270,6 +270,64 @@ static int cmd_repack(const char *pkg, const char *outdir) {
 }
 
 // ---------- install ----------
+// Runs a command with its output passed through line by line, remembering the first
+// "Unable to parse package file <path>" (a damaged apt list) and the last "E:" line.
+static int run_capture(const char *path, char *const argv[], char *badList, size_t badLen, char *lastErr, size_t errLen) {
+    if (badList) badList[0] = 0;
+    if (lastErr) lastErr[0] = 0;
+    if (access(path, X_OK) != 0) { fprintf(stderr, "missing %s\n", path); return -1; }
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    pid_t pid;
+    int err = posix_spawn(&pid, path, &fa, NULL, argv, gEnv);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (err != 0) { close(fds[0]); return -1; }
+    FILE *in = fdopen(fds[0], "r");
+    char line[4096];
+    const char *marker = "Unable to parse package file ";
+    while (in && fgets(line, sizeof(line), in)) {
+        fputs(line, stdout);
+        fflush(stdout);
+        line[strcspn(line, "\r\n")] = 0;
+        char *m = strstr(line, marker);
+        if (m && badList && !badList[0]) {
+            snprintf(badList, badLen, "%s", m + strlen(marker));
+            char *paren = strstr(badList, " (");
+            if (paren) *paren = 0;
+        }
+        if (lastErr && strncmp(line, "E: ", 3) == 0) snprintf(lastErr, errLen, "%s", line + 3);
+    }
+    if (in) fclose(in); else close(fds[0]);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+// Deletes a damaged apt list file named by apt (it is only a cache; apt downloads it again on the next refresh).
+static int remove_bad_list(const char *named) {
+    if (!named[0] || strstr(named, "..") || !strstr(named, "/var/lib/apt/lists/")) return -1;
+    char real[PATH_MAX], lists[PATH_MAX];
+    if (gRootHide && named[0] == '/' && strncmp(named, gRoot, strlen(gRoot)) != 0) jb(real, sizeof(real), named);
+    else snprintf(real, sizeof(real), "%s", named);
+    jb(lists, sizeof(lists), "/var/lib/apt/lists/");
+    if (strncmp(real, lists, strlen(lists)) != 0 || strchr(real + strlen(lists), '/')) return -1;
+    return unlink(real);
+}
+
+static void dpkg_configure_pending(void) {
+    char dpkg[PATH_MAX];
+    jb(dpkg, sizeof(dpkg), "/usr/bin/dpkg");
+    char *cfg[] = { dpkg, "--configure", "-a", NULL };
+    run(dpkg, cfg);
+}
+
 static int cmd_install(const char *workdir) {
     if (!valid_work_dir(workdir)) { fprintf(stderr, "bad arguments\n"); return 2; }
     char listPath[PATH_MAX];
@@ -277,42 +335,48 @@ static int cmd_install(const char *workdir) {
     FILE *f = fopen(listPath, "r");
     if (!f) { fprintf(stderr, "no install list\n"); return 3; }
 
-    char aptget[PATH_MAX];
-    jb(aptget, sizeof(aptget), "/usr/bin/apt-get");
-    char *base[] = { aptget, "-y",
-        "-o", "Acquire::AllowInsecureRepositories=true",
-        "-o", "APT::Get::AllowUnauthenticated=true",
-        "-o", "Acquire::Languages=none",
-        "-o", "Acquire::http::Timeout=20",
-        "-o", "Acquire::https::Timeout=20",
-        "-o", "Acquire::Retries=1",
-        "-o", "Dpkg::Options::=--force-confdef",
-        "-o", "Dpkg::Options::=--force-confold",
-        "--allow-downgrades", "install" };
-    size_t nb = sizeof(base) / sizeof(base[0]), cap = nb + 1024, n = 0;
-    char **argv = calloc(cap + 1, sizeof(char *));
-    for (; n < nb; n++) argv[n] = base[n];
-
+    // items in the order the app wrote them (dependencies first)
+    size_t cap = 2048, items = 0, fromSources = 0, wl = strlen(workdir);
+    char **item = calloc(cap, sizeof(char *));     // as given to apt
+    char **label = calloc(cap, sizeof(char *));    // package id, for messages
     char line[PATH_MAX];
-    size_t wl = strlen(workdir), items = 0, fromSources = 0;
-    while (fgets(line, sizeof(line), f) && n < cap) {
+    while (fgets(line, sizeof(line), f) && items < cap) {
         line[strcspn(line, "\r\n")] = 0;
         if (!line[0]) continue;
         if (line[0] == '/') {
             if (strncmp(line, workdir, wl) != 0 || line[wl] != '/' || strstr(line, "..") || !ends_with(line, ".deb")) {
                 fprintf(stderr, "skipping %s (not in the backup)\n", line); continue;
             }
-        } else if (!valid_pkg(line)) { fprintf(stderr, "skipping bad name %s\n", line); continue; }
-        argv[n++] = line[0] == '/' ? tool_path(line) : strdup(line);
+            item[items] = tool_path(line);
+            const char *base = strrchr(line, '/') + 1;
+            label[items] = strndup(base, strlen(base) - 4);
+        } else {
+            if (!valid_pkg(line)) { fprintf(stderr, "skipping bad name %s\n", line); continue; }
+            item[items] = strdup(line);
+            label[items] = strdup(line);
+            fromSources++;
+        }
         items++;
-        if (line[0] != '/') fromSources++;
     }
     fclose(f);
-    argv[n] = NULL;
     if (!items) { printf("Nothing to install.\n"); return 0; }
 
-    // refreshing every source is only needed when something has to be downloaded
-    if (fromSources) {
+    char aptget[PATH_MAX];
+    jb(aptget, sizeof(aptget), "/usr/bin/apt-get");
+
+    // Everything offline: apt reads only the backup's debs and what is installed, not the cached
+    // source lists, so a damaged or huge list from some repo can't get in the way.
+    char listsOpt[PATH_MAX + 32] = "";
+    if (!fromSources) {
+        char lists[PATH_MAX], partial[PATH_MAX];
+        snprintf(lists, sizeof(lists), "%s/.aptlists", workdir);
+        snprintf(partial, sizeof(partial), "%s/partial", lists);
+        mkdirs(partial, 0755);
+        char *t = tool_path(lists);
+        snprintf(listsOpt, sizeof(listsOpt), "Dir::State::Lists=%s", t);
+        free(t);
+        printf("Everything comes from the backup's .deb files, so your source lists aren't used or refreshed.\n");
+    } else {
         printf("== Refreshing sources (%zu package(s) come from them; up to 5 minutes) ==\n", fromSources); fflush(stdout);
         char *upd[] = { aptget, "-qq",
             "-o", "Acquire::AllowInsecureRepositories=true",
@@ -325,20 +389,73 @@ static int cmd_install(const char *workdir) {
         if (u == -2) printf("Refreshing took too long and was stopped; using the source lists you already had.\n");
         else if (u != 0) printf("Some sources couldn't be refreshed (code %d); continuing.\n", u);
         else printf("Sources refreshed.\n");
-    } else {
-        printf("Everything comes from the backup's .deb files, so sources aren't refreshed.\n");
     }
 
-    printf("== Installing %zu package(s) ==\n", items); fflush(stdout);
-    int rc = run(aptget, argv);
-    if (rc != 0) {
-        printf("apt-get install failed with code %d; trying dpkg --configure -a\n", rc); fflush(stdout);
-        char dpkg[PATH_MAX];
-        jb(dpkg, sizeof(dpkg), "/usr/bin/dpkg");
-        char *cfg[] = { dpkg, "--configure", "-a", NULL };
-        run(dpkg, cfg);
+    const char *opts[] = { "-y",
+        "-o", "Acquire::AllowInsecureRepositories=true",
+        "-o", "APT::Get::AllowUnauthenticated=true",
+        "-o", "Acquire::Languages=none",
+        "-o", "Acquire::http::Timeout=20",
+        "-o", "Acquire::https::Timeout=20",
+        "-o", "Acquire::Retries=1",
+        "-o", "Dpkg::Options::=--force-confdef",
+        "-o", "Dpkg::Options::=--force-confold",
+        "--allow-downgrades" };
+    size_t no = sizeof(opts) / sizeof(opts[0]);
+    char **argv = calloc(no + items + 8, sizeof(char *));
+    char bad[PATH_MAX], lastErr[1024];
+
+    // 1. everything in one apt run (fast, apt sorts out the order)
+    int rc = -1;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        size_t n = 0;
+        argv[n++] = aptget;
+        for (size_t i = 0; i < no; i++) argv[n++] = (char *)opts[i];
+        if (listsOpt[0]) { argv[n++] = "-o"; argv[n++] = listsOpt; }
+        argv[n++] = "install";
+        for (size_t i = 0; i < items; i++) argv[n++] = item[i];
+        argv[n] = NULL;
+        printf("== Installing %zu package(s) ==\n", items); fflush(stdout);
+        rc = run_capture(aptget, argv, bad, sizeof(bad), lastErr, sizeof(lastErr));
+        if (rc == 0) return 0;
+        if (bad[0] && remove_bad_list(bad) == 0) {
+            printf("Removed the damaged source list %s; trying again.\n", bad);
+            continue;
+        }
+        break;
     }
-    return rc == 0 ? 0 : 7;
+
+    // 2. one at a time, in the app's order (dependencies first), so one package that can't
+    //    be installed here (e.g. made for another iOS version) doesn't stop the rest
+    printf("== The combined install failed (code %d); installing one package at a time ==\n", rc); fflush(stdout);
+    dpkg_configure_pending();
+    size_t failed = 0;
+    char *failedList = calloc(items, 256);
+    for (size_t k = 0; k < items; k++) {
+        size_t n = 0;
+        argv[n++] = aptget;
+        for (size_t i = 0; i < no; i++) argv[n++] = (char *)opts[i];
+        if (listsOpt[0]) { argv[n++] = "-o"; argv[n++] = listsOpt; }
+        argv[n++] = "install";
+        argv[n++] = item[k];
+        argv[n] = NULL;
+        printf("-- %s\n", label[k]); fflush(stdout);
+        int r = run_capture(aptget, argv, bad, sizeof(bad), lastErr, sizeof(lastErr));
+        if (r != 0 && bad[0] && remove_bad_list(bad) == 0)
+            r = run_capture(aptget, argv, bad, sizeof(bad), lastErr, sizeof(lastErr));
+        if (r != 0) {
+            failed++;
+            printf("NOT INSTALLED %s: %s\n", label[k], lastErr[0] ? lastErr : "apt-get failed");
+            if (strlen(failedList) + strlen(label[k]) + 3 < items * 256) {
+                if (failedList[0]) strcat(failedList, ", ");
+                strcat(failedList, label[k]);
+            }
+            dpkg_configure_pending();
+        }
+    }
+    printf("== Installed %zu of %zu package(s) ==\n", items - failed, items);
+    if (failed) printf("Not installed (%zu): %s\n", failed, failedList);
+    return failed ? 7 : 0;
 }
 
 // ---------- sources / prefs ----------

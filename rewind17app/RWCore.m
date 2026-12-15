@@ -746,6 +746,38 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
     return written;
 }
 
+// Install lines sorted so every package comes after the packages it depends on (as recorded in the backup).
++ (NSArray<NSString *> *)dependencyOrder:(NSArray<NSString *> *)lines ids:(NSArray<NSString *> *)ids manifest:(NSDictionary *)manifest {
+    NSMutableDictionary<NSString *, NSArray *> *deps = [NSMutableDictionary dictionary];
+    for (NSDictionary *e in manifest[@"packages"]) {
+        if (![e isKindOfClass:NSDictionary.class] || ![e[@"id"] isKindOfClass:NSString.class]) continue;
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSString *group in e[@"depends"]) {
+            if (![group isKindOfClass:NSString.class]) continue;
+            for (NSString *alt in [group componentsSeparatedByString:@"|"])
+                [names addObject:[alt stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]];
+        }
+        deps[e[@"id"]] = names;
+    }
+    NSMutableDictionary *lineOf = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < ids.count && i < lines.count; i++) lineOf[ids[i]] = lines[i];
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *done = [NSMutableSet set], *visiting = [NSMutableSet set];
+    __block void (^visit)(NSString *);
+    __weak __block void (^weakVisit)(NSString *);
+    visit = ^(NSString *ident) {
+        if ([done containsObject:ident] || [visiting containsObject:ident] || !lineOf[ident]) return;
+        [visiting addObject:ident];
+        for (NSString *d in deps[ident]) weakVisit(d);
+        [visiting removeObject:ident];
+        [done addObject:ident];
+        [out addObject:lineOf[ident]];
+    };
+    weakVisit = visit;
+    for (NSString *ident in ids) visit(ident);
+    return out;
+}
+
 // Can this backup's .deb files be installed on this jailbreak? Old backups without a type count as roothide.
 + (BOOL)debsFitThisJailbreak:(NSDictionary *)manifest {
     NSString *type = [manifest[@"jailbreak"] isKindOfClass:NSString.class] ? manifest[@"jailbreak"] : @"roothide";
@@ -777,7 +809,7 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
         if (!sameJailbreak)
             log([NSString stringWithFormat:@"This backup was made on a %@ jailbreak and this one is %@: its .deb files don't fit here, so every package comes from your sources.",
                  manifest[@"jailbreak"], [self jailbreakType]]);
-        NSMutableArray *lines = [NSMutableArray array];
+        NSMutableArray *lines = [NSMutableArray array], *lineIds = [NSMutableArray array];
         for (NSDictionary *entry in manifest[@"packages"]) {
             NSString *ident = entry[@"id"];
             if (![ident isKindOfClass:NSString.class] || ![packageIds containsObject:ident]) continue;
@@ -785,6 +817,7 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
             if (have) { log([NSString stringWithFormat:@"• %@: already installed (%@)", entry[@"name"] ?: ident, have.version]); continue; }
             NSString *deb = sameJailbreak ? entry[@"deb"] : nil;
             NSString *debPath = [deb isKindOfClass:NSString.class] ? [folder stringByAppendingPathComponent:deb] : nil;
+            [lineIds addObject:ident];
             if (debPath && [fm fileExistsAtPath:debPath]) {
                 [lines addObject:debPath];
                 log([NSString stringWithFormat:@"• %@ %@: from the backup's .deb", entry[@"name"] ?: ident, entry[@"version"] ?: @""]);
@@ -794,10 +827,15 @@ static void RWAddURIsOfFile(NSString *path, NSMutableSet *set) {
             }
         }
         if (lines.count) {
-            [[[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:[folder stringByAppendingPathComponent:@"install.txt"]
-                                                                                   atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            int rc = [self runHelper:@[@"install", folder] log:log];
-            if (rc != 0) [problems addObject:[NSString stringWithFormat:@"package install (%d)", rc]];
+            NSArray *ordered = [self dependencyOrder:lines ids:lineIds manifest:manifest];
+            [[[ordered componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] writeToFile:[folder stringByAppendingPathComponent:@"install.txt"]
+                                                                                     atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            __block NSString *notInstalled = nil;
+            int rc = [self runHelper:@[@"install", folder] log:^(NSString *line) {
+                if ([line hasPrefix:@"Not installed ("]) notInstalled = line;
+                log(line);
+            }];
+            if (rc != 0) [problems addObject:notInstalled ?: [NSString stringWithFormat:@"package install (%d)", rc]];
         } else {
             log(@"Nothing to install.");
         }
