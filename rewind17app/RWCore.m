@@ -43,6 +43,52 @@ extern char **environ;
 @implementation RWBackupInfo
 @end
 
+@implementation RWRelation
+@end
+
+#pragma mark - Debian versions
+
+static int RWVerOrder(char c) {
+    if (c >= '0' && c <= '9') return 0;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return c;
+    if (c == '~') return -1;
+    if (c) return c + 256;
+    return 0;
+}
+
+// dpkg's verrevcmp
+static int RWVerRevCmp(const char *a, const char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    while (*a || *b) {
+        int firstDiff = 0;
+        while ((*a && !(*a >= '0' && *a <= '9')) || (*b && !(*b >= '0' && *b <= '9'))) {
+            int ac = RWVerOrder(*a), bc = RWVerOrder(*b);
+            if (ac != bc) return ac - bc;
+            a++; b++;
+        }
+        while (*a == '0') a++;
+        while (*b == '0') b++;
+        while ((*a >= '0' && *a <= '9') && (*b >= '0' && *b <= '9')) {
+            if (!firstDiff) firstDiff = *a - *b;
+            a++; b++;
+        }
+        if (*a >= '0' && *a <= '9') return 1;
+        if (*b >= '0' && *b <= '9') return -1;
+        if (firstDiff) return firstDiff;
+    }
+    return 0;
+}
+
+static void RWSplitVersion(NSString *v, long *epoch, NSString **upstream, NSString **revision) {
+    *epoch = 0;
+    NSRange c = [v rangeOfString:@":"];
+    if (c.location != NSNotFound) { *epoch = [[v substringToIndex:c.location] integerValue]; v = [v substringFromIndex:c.location + 1]; }
+    NSRange d = [v rangeOfString:@"-" options:NSBackwardsSearch];
+    if (d.location != NSNotFound) { *upstream = [v substringToIndex:d.location]; *revision = [v substringFromIndex:d.location + 1]; }
+    else { *upstream = v; *revision = @""; }
+}
+
 #pragma mark - Core
 
 static NSString *gLogPath = nil;   // log file of the running job
@@ -274,6 +320,131 @@ static NSSet<NSString *> *RWAutoInstalled(void) {
         }
     }
     return [result sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
+}
+
++ (int)compareVersion:(NSString *)a with:(NSString *)b {
+    long ea, eb;
+    NSString *ua, *ra, *ub, *rb;
+    RWSplitVersion(a ?: @"", &ea, &ua, &ra);
+    RWSplitVersion(b ?: @"", &eb, &ub, &rb);
+    if (ea != eb) return ea < eb ? -1 : 1;
+    int r = RWVerRevCmp(ua.UTF8String, ub.UTF8String);
+    if (r) return r;
+    return RWVerRevCmp(ra.UTF8String, rb.UTF8String);
+}
+
+// "name:arch (op version)" -> name, op, version
+static void RWParseAlt(NSString *alt, NSString **name, NSString **op, NSString **version) {
+    NSString *t = [alt stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    *op = nil; *version = nil;
+    NSRange open = [t rangeOfString:@"("];
+    NSString *n = open.location == NSNotFound ? t : [t substringToIndex:open.location];
+    if (open.location != NSNotFound) {
+        NSRange close = [t rangeOfString:@")" options:0 range:NSMakeRange(open.location, t.length - open.location)];
+        NSString *inside = [t substringWithRange:NSMakeRange(open.location + 1, (close.location == NSNotFound ? t.length : close.location) - open.location - 1)];
+        inside = [inside stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSUInteger i = 0;
+        while (i < inside.length && [@"<>=" rangeOfString:[inside substringWithRange:NSMakeRange(i, 1)]].location != NSNotFound) i++;
+        *op = [inside substringToIndex:i];
+        *version = [[inside substringFromIndex:i] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
+    n = [[n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] componentsSeparatedByString:@":"].firstObject.lowercaseString;
+    *name = n ?: @"";
+}
+
+static BOOL RWVersionMeets(NSString *have, NSString *op, NSString *want) {
+    if (!op.length || !want.length) return YES;
+    int c = [RWCore compareVersion:have with:want];
+    if ([op isEqualToString:@">="] || [op isEqualToString:@">"]) return c >= 0;
+    if ([op isEqualToString:@"<="] || [op isEqualToString:@"<"]) return c <= 0;
+    if ([op isEqualToString:@">>"]) return c > 0;
+    if ([op isEqualToString:@"<<"]) return c < 0;
+    if ([op isEqualToString:@"="]) return c == 0;
+    return YES;
+}
+
+// name -> @[@[providerId, providedVersion or @""]]
+static NSDictionary<NSString *, NSArray *> *RWProvidesMap(NSDictionary<NSString *, RWPackage *> *installed) {
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    for (RWPackage *p in installed.allValues) {
+        for (NSString *part in [p.fields[@"Provides"] componentsSeparatedByString:@","]) {
+            NSString *n, *op, *v;
+            RWParseAlt(part, &n, &op, &v);
+            if (!n.length) continue;
+            NSMutableArray *list = map[n] ?: [NSMutableArray array];
+            [list addObject:@[p.identifier, v ?: @""]];
+            map[n] = list;
+        }
+    }
+    return map;
+}
+
++ (NSArray<RWRelation *> *)relations:(NSString *)field ofPackage:(RWPackage *)p installed:(NSDictionary<NSString *, RWPackage *> *)installed {
+    NSString *value = p.fields[field];
+    if (!value.length) return @[];
+    NSDictionary *provides = RWProvidesMap(installed);
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *group in [value componentsSeparatedByString:@","]) {
+        NSString *text = [[group stringByReplacingOccurrencesOfString:@"\n" withString:@" "] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!text.length) continue;
+        RWRelation *r = [RWRelation new];
+        r.text = text;
+        for (NSString *alt in [text componentsSeparatedByString:@"|"]) {
+            NSString *n, *op, *v;
+            RWParseAlt(alt, &n, &op, &v);
+            if (!n.length) continue;
+            RWPackage *direct = installed[n];
+            if (direct) {
+                if (RWVersionMeets(direct.version, op, v)) { r.satisfied = YES; r.satisfiedBy = direct.identifier; r.note = nil; break; }
+                if (!r.note) { r.satisfiedBy = direct.identifier; r.note = [NSString stringWithFormat:@"%@ %@ is installed, but this needs %@ %@", direct.name, direct.version, op, v]; }
+            }
+            for (NSArray *pv in provides[n]) {
+                NSString *pid = pv[0], *pver = pv[1];
+                if ([pid isEqualToString:p.identifier]) continue;
+                BOOL ok = !op.length || (pver.length && RWVersionMeets(pver, op, v));
+                if (ok) { r.satisfied = YES; r.satisfiedBy = pid; r.via = n; r.note = nil; break; }
+                if (!r.note) {
+                    r.satisfiedBy = pid; r.via = n;
+                    r.note = pver.length ? [NSString stringWithFormat:@"%@ provides %@ %@, but this needs %@ %@", installed[pid].name, n, pver, op, v]
+                                         : [NSString stringWithFormat:@"%@ provides %@ without a version, but this needs %@ %@", installed[pid].name, n, op, v];
+                }
+            }
+            if (r.satisfied) break;
+        }
+        if (!r.satisfied && !r.note) r.satisfiedBy = nil;
+        [out addObject:r];
+    }
+    return out;
+}
+
++ (NSArray<NSDictionary *> *)packagesNeeding:(RWPackage *)p installed:(NSDictionary<NSString *, RWPackage *> *)installed {
+    NSMutableSet *names = [NSMutableSet setWithObject:p.identifier];
+    for (NSString *part in [p.fields[@"Provides"] componentsSeparatedByString:@","]) {
+        NSString *n, *op, *v;
+        RWParseAlt(part, &n, &op, &v);
+        if (n.length) [names addObject:n];
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    for (RWPackage *q in installed.allValues) {
+        if ([q.identifier isEqualToString:p.identifier]) continue;
+        for (NSString *field in @[@"Pre-Depends", @"Depends"]) {
+            NSString *hit = nil;
+            for (NSString *group in [q.fields[field] componentsSeparatedByString:@","])
+                for (NSString *alt in [group componentsSeparatedByString:@"|"]) {
+                    NSString *n, *op, *v;
+                    RWParseAlt(alt, &n, &op, &v);
+                    if ([names containsObject:n]) { hit = n; break; }
+                }
+            if (hit) {
+                [out addObject:@{ @"package": q, @"field": field, @"via": [hit isEqualToString:p.identifier] ? @"" : hit }];
+                break;
+            }
+        }
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [((RWPackage *)a[@"package"]).name caseInsensitiveCompare:((RWPackage *)b[@"package"]).name];
+    }];
+    return out;
 }
 
 static void RWCollectDefaults(id obj, NSMutableSet *out) {

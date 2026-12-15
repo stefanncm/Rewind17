@@ -279,6 +279,150 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 }
 @end
 
+#pragma mark - Package details
+
+@interface RWPackageDetailController : UITableViewController
+@property (nonatomic, strong) RWPackage *package;
+@property (nonatomic, strong) NSDictionary<NSString *, RWPackage *> *installed;
+@end
+
+@implementation RWPackageDetailController {
+    NSMutableArray<NSString *> *_titles;     // section titles
+    NSMutableArray<NSArray *> *_rows;        // per section: @[@{title, detail, color, target}]
+}
+- (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.package.name;
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    [self build];
+}
+- (NSDictionary *)row:(NSString *)title detail:(NSString *)detail color:(UIColor *)color target:(NSString *)target {
+    NSMutableDictionary *d = [@{ @"title": title ?: @"", @"detail": detail ?: @"" } mutableCopy];
+    if (color) d[@"color"] = color;
+    if (target && self.installed[target] && ![target isEqualToString:self.package.identifier]) d[@"target"] = target;
+    return d;
+}
+- (NSString *)describe:(NSString *)ident {
+    RWPackage *p = self.installed[ident];
+    return p ? [NSString stringWithFormat:@"%@ %@", p.name, p.version] : ident;
+}
+- (void)build {
+    RWPackage *p = self.package;
+    NSDictionary *f = p.fields;
+    _titles = [NSMutableArray array];
+    _rows = [NSMutableArray array];
+
+    NSMutableArray *info = [NSMutableArray array];
+    [info addObject:[self row:@"Package" detail:p.identifier color:nil target:nil]];
+    [info addObject:[self row:@"Version" detail:p.version color:nil target:nil]];
+    if (p.architecture.length) [info addObject:[self row:@"Architecture" detail:p.architecture color:nil target:nil]];
+    if (p.section.length) [info addObject:[self row:@"Section" detail:p.section color:nil target:nil]];
+    if (p.maintainer.length) [info addObject:[self row:@"Maintainer" detail:p.maintainer color:nil target:nil]];
+    if ([f[@"Author"] length]) [info addObject:[self row:@"Author" detail:f[@"Author"] color:nil target:nil]];
+    if ([f[@"Installed-Size"] length])
+        [info addObject:[self row:@"Installed size" detail:[RWCore sizeString:(unsigned long long)[f[@"Installed-Size"] longLongValue] * 1024] color:nil target:nil]];
+    NSString *kind = p.isBase ? @"Part of the jailbreak" : p.isTweak ? @"Tweak / app" : @"Package";
+    if (p.autoInstalled) kind = [kind stringByAppendingString:@" • installed as a dependency"];
+    [info addObject:[self row:@"Kind" detail:kind color:nil target:nil]];
+    [_titles addObject:@"Package"];
+    [_rows addObject:info];
+
+    NSString *desc = [f[@"Description"] stringByReplacingOccurrencesOfString:@"\n ." withString:@"\n"];
+    if (desc.length) {
+        [_titles addObject:@"Description"];
+        [_rows addObject:@[[self row:[desc stringByReplacingOccurrencesOfString:@"\n " withString:@"\n"] detail:nil color:nil target:nil]]];
+    }
+
+    // relations
+    for (NSString *field in @[@"Pre-Depends", @"Depends", @"Recommends", @"Conflicts", @"Breaks"]) {
+        NSArray<RWRelation *> *rels = [RWCore relations:field ofPackage:p installed:self.installed];
+        if (!rels.count) continue;
+        BOOL negative = [field isEqualToString:@"Conflicts"] || [field isEqualToString:@"Breaks"];
+        BOOL optional = [field isEqualToString:@"Recommends"];
+        NSMutableArray *rows = [NSMutableArray array];
+        NSUInteger bad = 0;
+        for (RWRelation *r in rels) {
+            NSString *detail;
+            UIColor *color;
+            if (negative) {
+                if (r.satisfied) { detail = [NSString stringWithFormat:@"⚠︎ installed: %@%@", [self describe:r.satisfiedBy], r.via ? [NSString stringWithFormat:@" (provides %@)", r.via] : @""]; color = UIColor.systemOrangeColor; bad++; }
+                else { detail = @"✓ not installed"; color = UIColor.systemGreenColor; }
+            } else if (r.satisfied) {
+                detail = r.via ? [NSString stringWithFormat:@"✓ %@ ← %@ (provides it)", r.via, [self describe:r.satisfiedBy]]
+                               : [NSString stringWithFormat:@"✓ installed: %@", [self describe:r.satisfiedBy]];
+                color = UIColor.systemGreenColor;
+            } else if (r.note) {
+                detail = [@"⚠︎ " stringByAppendingString:r.note];
+                color = UIColor.systemOrangeColor;
+                bad++;
+            } else {
+                detail = optional ? @"– not installed (optional)" : @"✗ missing";
+                color = optional ? UIColor.secondaryLabelColor : UIColor.systemRedColor;
+                if (!optional) bad++;
+            }
+            [rows addObject:[self row:r.text detail:detail color:color target:r.satisfiedBy]];
+        }
+        NSString *title = negative ? (bad ? [NSString stringWithFormat:@"%@ (%lu installed!)", field, (unsigned long)bad] : field)
+                                   : (optional ? field : [NSString stringWithFormat:@"%@ (%lu of %lu met)", field, (unsigned long)(rels.count - bad), (unsigned long)rels.count]);
+        [_titles addObject:title];
+        [_rows addObject:rows];
+    }
+
+    if ([f[@"Provides"] length]) {
+        NSMutableArray *rows = [NSMutableArray array];
+        for (NSString *part in [f[@"Provides"] componentsSeparatedByString:@","]) {
+            NSString *t = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (t.length) [rows addObject:[self row:t detail:nil color:nil target:nil]];
+        }
+        [_titles addObject:@"Provides"];
+        [_rows addObject:rows];
+    }
+
+    NSArray *needed = [RWCore packagesNeeding:p installed:self.installed];
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *n in needed) {
+        RWPackage *q = n[@"package"];
+        NSString *how = [n[@"via"] length] ? [NSString stringWithFormat:@"%@ %@ (provided by this package)", n[@"field"], n[@"via"]] : n[@"field"];
+        [rows addObject:[self row:[NSString stringWithFormat:@"%@ %@", q.name, q.version] detail:how color:nil target:q.identifier]];
+    }
+    if (!rows.count) [rows addObject:[self row:@"Nothing installed depends on it" detail:nil color:UIColor.secondaryLabelColor target:nil]];
+    [_titles addObject:[NSString stringWithFormat:@"Needed by (%lu)", (unsigned long)needed.count]];
+    [_rows addObject:rows];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _rows.count; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return _rows[s].count; }
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return _titles[s]; }
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    return s == (NSInteger)_rows.count - 1 ? @"Read from dpkg's status file in the jailbreak. Tap a package to see its details." : nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    NSDictionary *r = _rows[ip.section][ip.row];
+    BOOL info = ip.section == 0;
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:(info ? UITableViewCellStyleValue1 : UITableViewCellStyleSubtitle) reuseIdentifier:nil];
+    c.textLabel.text = r[@"title"];
+    c.textLabel.numberOfLines = 0;
+    c.detailTextLabel.text = [r[@"detail"] length] ? r[@"detail"] : nil;
+    c.detailTextLabel.numberOfLines = 0;
+    c.detailTextLabel.textColor = r[@"color"] ?: UIColor.secondaryLabelColor;
+    if (!info && !c.detailTextLabel.text && r[@"color"]) c.textLabel.textColor = r[@"color"];
+    if (info) { c.detailTextLabel.numberOfLines = 2; c.textLabel.numberOfLines = 1; }
+    if ([_titles[ip.section] isEqualToString:@"Description"]) c.textLabel.font = [UIFont systemFontOfSize:15];
+    c.accessoryType = r[@"target"] ? UITableViewCellAccessoryDisclosureIndicator : UITableViewCellAccessoryNone;
+    c.selectionStyle = r[@"target"] ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    NSString *target = _rows[ip.section][ip.row][@"target"];
+    if (!target) return;
+    RWPackageDetailController *d = [RWPackageDetailController new];
+    d.package = self.installed[target];
+    d.installed = self.installed;
+    [self.navigationController pushViewController:d animated:YES];
+}
+@end
+
 #pragma mark - Package picker
 
 @interface RWPickerController : UITableViewController <UISearchResultsUpdating>
@@ -367,7 +511,10 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     NSString *extra = p.isBase ? @" • core" : (p.autoInstalled ? @" • dependency" : @"");
     c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", p.version, p.section.length ? p.section : p.identifier, extra];
     c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    c.accessoryType = [_selected containsObject:p.identifier] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    BOOL on = [_selected containsObject:p.identifier];
+    c.imageView.image = [UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle"];
+    c.imageView.tintColor = on ? self.view.tintColor : UIColor.tertiaryLabelColor;
+    c.accessoryType = UITableViewCellAccessoryDetailButton;   // ⓘ = package details
     return c;
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
@@ -376,6 +523,12 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if ([_selected containsObject:ident]) [_selected removeObject:ident]; else [_selected addObject:ident];
     [tv reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
     [self updateToolbar];
+}
+- (void)tableView:(UITableView *)tv accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)ip {
+    RWPackageDetailController *d = [RWPackageDetailController new];
+    d.package = _shown[ip.row];
+    d.installed = _installed;
+    [self.navigationController pushViewController:d animated:YES];
 }
 - (void)next {
     if (!_selected.count) return;

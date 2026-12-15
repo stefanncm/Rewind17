@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.2.5"
+#define RW_VERSION @"1.3.0"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
@@ -23,6 +23,15 @@ typedef void (^RWLog)(NSString *line);
 @property (nonatomic, assign) BOOL autoInstalled;          // apt marked it as a dependency
 // [[alt1, alt2], [dep2], ...] package names from Pre-Depends + Depends
 - (NSArray<NSArray<NSString *> *> *)dependencyGroups;
+@end
+
+// One dependency group of a package ("a (>= 1) | b"), checked against what is installed.
+@interface RWRelation : NSObject
+@property (nonatomic, copy) NSString *text;                    // as written in the control field
+@property (nonatomic, assign) BOOL satisfied;                  // an installed package fulfils it
+@property (nonatomic, copy, nullable) NSString *satisfiedBy;   // that package's id
+@property (nonatomic, copy, nullable) NSString *via;           // the provided name, when through Provides
+@property (nonatomic, copy, nullable) NSString *note;          // what is wrong (version too old, ...)
 @end
 
 @interface RWBackupInfo : NSObject
@@ -48,6 +57,12 @@ typedef void (^RWLog)(NSString *line);
 + (NSArray<NSString *> *)filesOfPackage:(NSString *)identifier;
 // Installed, non-base dependencies of ids (recursively), not including ids themselves.
 + (NSArray<NSString *> *)dependenciesOf:(NSArray<NSString *> *)ids installed:(NSDictionary<NSString *, RWPackage *> *)installed;
+// A control field (Depends, Pre-Depends, Recommends, Conflicts, ...) checked against the installed packages
++ (NSArray<RWRelation *> *)relations:(NSString *)field ofPackage:(RWPackage *)p installed:(NSDictionary<NSString *, RWPackage *> *)installed;
+// Installed packages whose Depends/Pre-Depends need p (by its name or a name it provides): @[@{package, field, via}]
++ (NSArray<NSDictionary *> *)packagesNeeding:(RWPackage *)p installed:(NSDictionary<NSString *, RWPackage *> *)installed;
+// Debian version comparison (<0, 0, >0)
++ (int)compareVersion:(NSString *)a with:(NSString *)b;
 // Preference files of the packages: @[@{domain, path, location(jbroot|real)}]
 + (NSArray<NSDictionary *> *)preferenceFilesFor:(NSArray<NSString *> *)ids;
 
