@@ -164,7 +164,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return s == 0 ? 2 : s == 1 ? 3 : 1; }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s { return s == 0 ? @"Packages" : s == 1 ? @"Include" : nil; }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
-    if (s == 0) return @"Dependencies that are part of the jailbreak itself (ElleKit, Procursus packages…) are left out.";
+    if (s == 0) return @"Every dependency is included, also jailbreak packages such as PreferenceLoader or patchloader, so a restore works offline. Only the device's firmware entry and essential system packages (dpkg, apt, bash…) are left out; every jailbreak has them.";
     if (s == 1) return @"With .deb files the restore works offline. Debs come from the apt/Sileo cache when possible, otherwise they're rebuilt from the installed files.";
     return [NSString stringWithFormat:@"Saved as a dated .zip in %@", [RWCore backupsDir]];
 }

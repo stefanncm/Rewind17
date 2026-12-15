@@ -125,6 +125,16 @@ static BOOL RWIsBaseId(NSString *ident) {
     return NO;
 }
 
+// Packages that must never be copied to another device: the per-device firmware package,
+// virtual cy+/gsc. names, and essential system packages every jailbreak already has.
+static BOOL RWNeverBackUp(RWPackage *p) {
+    NSString *ident = p.identifier;
+    if ([ident isEqualToString:@"firmware"] || [ident hasPrefix:@"cy+"] || [ident hasPrefix:@"gsc."]) return YES;
+    if ([[p.fields[@"Essential"] lowercaseString] isEqualToString:@"yes"]) return YES;
+    if ([[p.fields[@"Priority"] lowercaseString] isEqualToString:@"required"]) return YES;
+    return NO;
+}
+
 static NSSet<NSString *> *RWAutoInstalled(void) {
     NSString *text = [NSString stringWithContentsOfFile:[RWCore jb:@"/var/lib/apt/extended_states"] encoding:NSUTF8StringEncoding error:nil];
     NSMutableSet *set = [NSMutableSet set];
@@ -225,7 +235,7 @@ static NSSet<NSString *> *RWAutoInstalled(void) {
             if (!resolved || [seen containsObject:resolved]) continue;
             [seen addObject:resolved];
             RWPackage *d = installed[resolved];
-            if (!d || d.isBase) continue;
+            if (!d || RWNeverBackUp(d)) continue;
             [result addObject:resolved];
             [queue addObject:resolved];
         }
@@ -516,7 +526,7 @@ static NSString *RWControlFrom(RWPackage *p) {
         NSMutableDictionary *entry = [@{ @"id": ident, @"name": p.name, @"version": p.version,
                                          @"architecture": p.architecture, @"section": p.section,
                                          @"selected": @([selected containsObject:ident]), @"depends": flatDeps } mutableCopy];
-        if (includeDebs && !p.isBase) {
+        if (includeDebs && !RWNeverBackUp(p)) {
             NSString *dest = [debsDir stringByAppendingPathComponent:[ident stringByAppendingPathExtension:@"deb"]];
             NSString *cache = [self cachedDebFor:p index:debIndex];
             if (cache && [fm copyItemAtPath:cache toPath:dest error:nil]) {
@@ -557,11 +567,48 @@ static NSString *RWControlFrom(RWPackage *p) {
                 }
             }
         } else {
-            log([NSString stringWithFormat:@"• %@ %@%@", p.name, p.version, p.isBase ? @" (core package, name only)" : @""]);
+            log([NSString stringWithFormat:@"• %@ %@%@", p.name, p.version, RWNeverBackUp(p) ? @" (system package, name only)" : @""]);
         }
         [entries addObject:entry];
     }
     if (includeDebs) log([NSString stringWithFormat:@"Debs: %d from cache, %d rebuilt (%d incomplete), %d without a deb.", cached, repacked, incomplete, failed]);
+
+    // Check that everything these packages depend on is either in the backup or a system package every jailbreak has.
+    {
+        NSMutableSet *covered = [NSMutableSet set];
+        for (NSDictionary *e in entries) if (!includeDebs || e[@"deb"]) [covered addObject:e[@"id"]];
+        for (RWPackage *q in installed.allValues) {
+            if (!RWNeverBackUp(q)) continue;
+            [covered addObject:q.identifier];
+            for (NSString *prov in [q.fields[@"Provides"] componentsSeparatedByString:@","]) {
+                NSString *n = [[prov componentsSeparatedByString:@"("].firstObject stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+                if (n.length) [covered addObject:n];
+            }
+        }
+        // names provided by packages in the backup count too
+        for (NSDictionary *e in entries) {
+            RWPackage *q = installed[e[@"id"]];
+            if (!q || (includeDebs && !e[@"deb"])) continue;
+            for (NSString *prov in [q.fields[@"Provides"] componentsSeparatedByString:@","]) {
+                NSString *n = [[prov componentsSeparatedByString:@"("].firstObject stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+                if (n.length) [covered addObject:n];
+            }
+        }
+        NSMutableArray *gaps = [NSMutableArray array];
+        for (NSDictionary *e in entries) {
+            RWPackage *q = installed[e[@"id"]];
+            for (NSArray *alts in q.dependencyGroups) {
+                BOOL ok = NO;
+                for (NSString *a in alts) if ([covered containsObject:a]) { ok = YES; break; }
+                if (!ok) [gaps addObject:[NSString stringWithFormat:@"%@ (needed by %@)", [alts componentsJoinedByString:@" | "], q.name]];
+            }
+        }
+        if (gaps.count)
+            log([NSString stringWithFormat:@"Not in this backup, so a restore will need your sources for: %@", [gaps componentsJoinedByString:@"; "]]);
+        else
+            log(includeDebs ? @"Every dependency is in this backup: a restore needs no sources."
+                            : @"Every dependency is listed (without .deb files a restore downloads them from your sources).");
+    }
 
     // 2. preferences
     NSMutableArray *prefEntries = [NSMutableArray array];
