@@ -9,8 +9,7 @@ permissions:
 
 jobs:
   build:
-    # Intel Mac: Apple-silicon (arm64) Mac runners are often queued for a long time
-    runs-on: macos-15-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
