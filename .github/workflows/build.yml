@@ -1,4 +1,4 @@
-name: Build Rewind17 (roothide + rootless)
+name: Build rewind17 (roothide + rootless)
 
 on:
   push:
@@ -64,17 +64,18 @@ jobs:
           for f in out/*.deb; do
             echo "== $f"
             dpkg-deb -f "$f" Package Version Architecture
-            dpkg-deb -c "$f" | grep -E 'Rewind17.app/Rewind17$|rewind17helper$'
+            dpkg-deb -c "$f" | grep -E 'rewind17.app/rewind17$|rewind17helper$'
           done
           [ "$(ls out/*_iphoneos-arm64e.deb | wc -l)" -eq 1 ] || { echo "missing roothide deb"; exit 1; }
           [ "$(ls out/*_iphoneos-arm64.deb | wc -l)" -eq 1 ] || { echo "missing rootless deb"; exit 1; }
-          dpkg-deb -c out/*_iphoneos-arm64.deb | grep -qE '(^|[ /.])var/jb/Applications/Rewind17.app/Rewind17$' || { echo "rootless deb is not under /var/jb"; exit 1; }
+          ! dpkg-deb -c out/*.deb | grep -q "Rewind17.app" || { echo "old Rewind17.app folder still in a deb"; exit 1; }
+          dpkg-deb -c out/*_iphoneos-arm64.deb | grep -qE '(^|[ /.])var/jb/Applications/rewind17.app/rewind17$' || { echo "rootless deb is not under /var/jb"; exit 1; }
           dpkg-deb -c out/*_iphoneos-arm64.deb | grep 'rewind17helper$' | grep -q '^-rwsr' || { echo "rootless helper is not setuid"; exit 1; }
           dpkg-deb -c out/*_iphoneos-arm64e.deb | grep 'rewind17helper$' | grep -q '^-rwsr' || { echo "roothide helper is not setuid"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Rewind17-debs
+          name: rewind17-debs
           path: out/*.deb
 
       - name: Remove previous release (keep only the newest build)
@@ -86,8 +87,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Rewind17 (latest build)
-          body: "Rewind17 for Dopamine on iOS 15-17. RootHide: the iphoneos-arm64e deb. Rootless: the iphoneos-arm64 deb. Easiest: add the Sileo source https://stefanncm.github.io/Rewind17/ and Sileo picks the right one. The app appears on the home screen."
+          name: rewind17 (latest build)
+          body: "Rewind17 for Dopamine on iOS 15-17. RootHide: the iphoneos-arm64e deb. Rootless: the iphoneos-arm64 deb. Easiest: add the Sileo source https://stefanncm.github.io/rewind17/ and Sileo picks the right one. The app appears on the home screen."
           files: out/*.deb
           make_latest: true
 
@@ -99,7 +100,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: Rewind17-debs
+          name: rewind17-debs
           path: newdeb
 
       - name: Get the current Sileo repo (gh-pages branch)
@@ -129,5 +130,5 @@ jobs:
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
           git add -A
-          git commit -qm "Repo: Rewind17 $(grep '^Version:' ../control | awk '{print $2}')" || exit 0
+          git commit -qm "Repo: rewind17 $(grep '^Version:' ../control | awk '{print $2}')" || exit 0
           git push -q origin HEAD:gh-pages

@@ -1,7 +1,7 @@
 {
   "minVersion": "0.1",
   "class": "DepictionTabView",
-  "headerImage": "https://stefanncm.github.io/Rewind17/CydiaIcon.png",
+  "headerImage": "https://stefanncm.github.io/rewind17/CydiaIcon.png",
   "tintColor": "#2563eb",
   "tabs": [
     {
@@ -14,7 +14,7 @@
         {"class": "DepictionTableTextView", "title": "Version", "text": "@VERSION@"},
         {"class": "DepictionTableTextView", "title": "Compatibility", "text": "iOS 15 – 17, Dopamine RootHide or rootless"},
         {"class": "DepictionTableTextView", "title": "Price", "text": "Free"},
-        {"class": "DepictionTableButtonView", "title": "Source Code", "action": "https://github.com/stefanncm/Rewind17"}
+        {"class": "DepictionTableButtonView", "title": "Source Code", "action": "https://github.com/stefanncm/rewind17"}
       ]
     }
   ]

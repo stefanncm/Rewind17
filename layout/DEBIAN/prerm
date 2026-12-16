@@ -4,7 +4,7 @@ ROOT="${0%/var/lib/dpkg/info/*}"
 [ "$ROOT" = "$0" ] && ROOT=""
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     for u in "$ROOT/usr/bin/uicache" "/usr/bin/uicache"; do
-        if [ -x "$u" ]; then "$u" -u "$ROOT/Applications/Rewind17.app" >/dev/null 2>&1 || "$u" -u /Applications/Rewind17.app >/dev/null 2>&1; break; fi
+        if [ -x "$u" ]; then "$u" -u "$ROOT/Applications/rewind17.app" >/dev/null 2>&1 || "$u" -u /Applications/rewind17.app >/dev/null 2>&1; break; fi
     done
 fi
 exit 0

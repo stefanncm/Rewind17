@@ -10,7 +10,7 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Delete every release file that is not a Rewind17 build
+      - name: Delete every release file that is not a rewind17 build
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

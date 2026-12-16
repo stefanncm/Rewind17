@@ -5,8 +5,24 @@ ROOT="${0%/var/lib/dpkg/info/*}"
 for p in "$ROOT/usr/libexec/rewind17helper" "/usr/libexec/rewind17helper" "/var/jb/usr/libexec/rewind17helper"; do
     if [ -f "$p" ]; then chown 0:0 "$p" 2>/dev/null; chmod 4755 "$p" 2>/dev/null; fi
 done
-mkdir -p /var/mobile/Documents/Rewind17 2>/dev/null && chown 501:501 /var/mobile/Documents/Rewind17 2>/dev/null
+# backups folder: Documents/Rewind17 (before 1.3.7) is renamed to Documents/rewind17
+DOCS=/var/mobile/Documents
+if ls "$DOCS" 2>/dev/null | grep -qx Rewind17; then
+    if ls "$DOCS" 2>/dev/null | grep -qx rewind17; then
+        mv -n "$DOCS/Rewind17/"* "$DOCS/rewind17/" 2>/dev/null; rmdir "$DOCS/Rewind17" 2>/dev/null
+    else
+        mv "$DOCS/Rewind17" "$DOCS/.rewind17-move" 2>/dev/null && mv "$DOCS/.rewind17-move" "$DOCS/rewind17" 2>/dev/null
+    fi
+fi
+mkdir -p "$DOCS/rewind17" 2>/dev/null && chown 501:501 "$DOCS/rewind17" 2>/dev/null
 for u in "$ROOT/usr/bin/uicache" "/usr/bin/uicache"; do
-    if [ -x "$u" ]; then "$u" -p "$ROOT/Applications/Rewind17.app" >/dev/null 2>&1 || "$u" -p /Applications/Rewind17.app >/dev/null 2>&1; break; fi
+    if [ -x "$u" ]; then
+        # before 1.3.7 the app was Rewind17.app: forget that path so no leftover icon stays
+        if [ ! -e "$ROOT/Applications/Rewind17.app/Rewind17" ] && [ ! -e /Applications/Rewind17.app/Rewind17 ]; then
+            "$u" -u "$ROOT/Applications/Rewind17.app" >/dev/null 2>&1; "$u" -u /Applications/Rewind17.app >/dev/null 2>&1
+        fi
+        "$u" -p "$ROOT/Applications/rewind17.app" >/dev/null 2>&1 || "$u" -p /Applications/rewind17.app >/dev/null 2>&1
+        break
+    fi
 done
 exit 0

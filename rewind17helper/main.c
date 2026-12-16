@@ -27,7 +27,7 @@
 
 extern char **environ;
 
-#define WORK_PREFIX "/var/mobile/Documents/Rewind17/.work/"
+#define WORK_PREFIX "/var/mobile/Documents/rewind17/.work/"
 #define MOBILE_UID 501
 #define MOBILE_GID 501
 
@@ -706,11 +706,11 @@ static int cmd_reboot(void) {
 // If the app reading our output goes away, the copy into the file goes on.
 static pid_t gTeePid = 0;
 static int start_log_copy(const char *logPath) {
-    const char *prefix = "/var/mobile/Documents/Rewind17/Logs/";
+    const char *prefix = "/var/mobile/Documents/rewind17/Logs/";
     if (strncmp(logPath, prefix, strlen(prefix)) != 0 || strstr(logPath, "..") || !ends_with(logPath, ".log") ||
         strchr(logPath + strlen(prefix), '/')) return -1;
-    mkdirs("/var/mobile/Documents/Rewind17/Logs", 0755);
-    chown("/var/mobile/Documents/Rewind17/Logs", MOBILE_UID, MOBILE_GID);
+    mkdirs("/var/mobile/Documents/rewind17/Logs", 0755);
+    chown("/var/mobile/Documents/rewind17/Logs", MOBILE_UID, MOBILE_GID);
     int logfd = open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
     if (logfd < 0) return -1;
     fchown(logfd, MOBILE_UID, MOBILE_GID);

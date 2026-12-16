@@ -110,7 +110,7 @@ static void RWAppendToLog(NSString *line) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSFileManager *fm = NSFileManager.defaultManager;
-        // The app lives in <jbroot>/Applications/Rewind17.app
+        // The app lives in <jbroot>/Applications/rewind17.app
         NSString *bundle = NSBundle.mainBundle.bundlePath;
         NSRange r = [bundle rangeOfString:@"/Applications/" options:NSBackwardsSearch];
         if (r.location != NSNotFound && r.location > 0) {
@@ -132,8 +132,24 @@ static void RWAppendToLog(NSString *line) {
 }
 
 + (NSString *)jb:(NSString *)path { return [[self jbroot] stringByAppendingString:path]; }
-+ (NSString *)backupsDir { return @"/var/mobile/Documents/Rewind17"; }
-+ (NSString *)workDir { return @"/var/mobile/Documents/Rewind17/.work"; }
++ (NSString *)backupsDir { return @"/var/mobile/Documents/rewind17"; }
++ (void)moveOldBackupsFolder {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = @"/var/mobile/Documents";
+    NSArray *names = [fm contentsOfDirectoryAtPath:docs error:nil];
+    if (![names containsObject:@"Rewind17"]) return;
+    NSString *old = [docs stringByAppendingPathComponent:@"Rewind17"], *now = [self backupsDir];
+    if ([names containsObject:@"rewind17"]) {
+        for (NSString *f in [fm contentsOfDirectoryAtPath:old error:nil])
+            [fm moveItemAtPath:[old stringByAppendingPathComponent:f] toPath:[now stringByAppendingPathComponent:f] error:nil];
+        [fm removeItemAtPath:old error:nil];
+    } else {
+        // through a temporary name, so it also works where names ignore case
+        NSString *tmp = [docs stringByAppendingPathComponent:@".rewind17-move"];
+        if ([fm moveItemAtPath:old toPath:tmp error:nil]) [fm moveItemAtPath:tmp toPath:now error:nil];
+    }
+}
++ (NSString *)workDir { return @"/var/mobile/Documents/rewind17/.work"; }
 + (NSString *)helperPath { return [self jb:@"/usr/libexec/rewind17helper"]; }
 
 + (NSString *)jailbreakType {
@@ -605,7 +621,7 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
         if ([other isEqualToData:mine]) return @"";
     }
     NSString *base = path.lastPathComponent.stringByDeletingPathExtension;
-    if (!base.length) base = @"Rewind17-Backup";
+    if (!base.length) base = @"rewind17-Backup";
     NSString *dest = [[self backupsDir] stringByAppendingPathComponent:[base stringByAppendingPathExtension:@"zip"]];
     for (int i = 2; [fm fileExistsAtPath:dest] && i < 1000; i++)
         dest = [[self backupsDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%d.zip", base, i]];
@@ -614,7 +630,7 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
 
 #pragma mark Logs
 
-+ (NSString *)logsDir { return @"/var/mobile/Documents/Rewind17/Logs"; }
++ (NSString *)logsDir { return @"/var/mobile/Documents/rewind17/Logs"; }
 
 + (NSString *)startLog:(NSString *)kind {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -770,7 +786,7 @@ static NSString *RWControlFrom(RWPackage *p) {
         NSDirectoryEnumerator *e = [fm enumeratorAtPath:dir];
         NSString *rel;
         while ((rel = [e nextObject])) {
-            if ([rel isEqualToString:@"Rewind17"] || e.level > 4) { [e skipDescendants]; continue; }
+            if ([rel caseInsensitiveCompare:@"rewind17"] == NSOrderedSame || e.level > 4) { [e skipDescendants]; continue; }
             if (![rel.pathExtension.lowercaseString isEqualToString:@"deb"]) continue;
             NSString *full = [dir stringByAppendingPathComponent:rel];
             NSString *real = full.stringByResolvingSymlinksInPath;
@@ -804,7 +820,7 @@ static NSString *RWControlFrom(RWPackage *p) {
     NSString *debsDir = [work stringByAppendingPathComponent:@"debs"];
     [fm removeItemAtPath:work error:nil];
     if (![fm createDirectoryAtPath:work withIntermediateDirectories:YES attributes:nil error:nil]) {
-        if (error) *error = @"Couldn't create the work folder in Documents/Rewind17.";
+        if (error) *error = @"Couldn't create the work folder in Documents/rewind17.";
         return nil;
     }
     NSDictionary<NSString *, RWPackage *> *installed = [self installedPackages];
@@ -975,7 +991,7 @@ static NSString *RWControlFrom(RWPackage *p) {
     // 5. zip
     log(@"Writing the zip…");
     [fm createDirectoryAtPath:[self backupsDir] withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *zip = [[self backupsDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"Rewind17-%@.zip", stamp]];
+    NSString *zip = [[self backupsDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"rewind17-%@.zip", stamp]];
     char err[512] = "";
     int rc = rw_zip_dir(work.fileSystemRepresentation, zip.fileSystemRepresentation, err, sizeof(err));
     [fm removeItemAtPath:work error:nil];

@@ -10,6 +10,7 @@
 
 @implementation RWAppDelegate
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
+    [RWCore moveOldBackupsFolder];
     [RWCore cleanWorkDir];
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.home = [RWHomeController new];
