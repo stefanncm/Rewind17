@@ -479,6 +479,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     NSArray<NSString *> *_titles;               // section titles
     NSArray<NSArray<RWPackage *> *> *_sections; // Tweaks, Dependencies (, Other packages)
     NSMutableSet<NSString *> *_selected;
+    NSSet<NSString *> *_auto;                   // dependencies the selection pulls in (gray checkmark)
     UISegmentedControl *_filter;
     UISearchController *_search;
 }
@@ -536,21 +537,23 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if (other.count) { [titles addObject:[NSString stringWithFormat:@"Jailbreak & other packages (%lu)", (unsigned long)other.count]]; [sections addObject:other]; }
     _titles = titles;
     _sections = sections;
-    [self.tableView reloadData];
     [self updateToolbar];
+    [self.tableView reloadData];
 }
 - (NSArray<RWPackage *> *)tweakRows {
     for (NSUInteger i = 0; i < _titles.count; i++) if ([_titles[i] hasPrefix:@"Tweaks"]) return _sections[i];
     return @[];
 }
 - (void)updateToolbar {
+    [self updateAuto];
     NSArray *tweaks = [self tweakRows];
     BOOL allSelected = tweaks.count > 0;
     for (RWPackage *p in tweaks) if (![_selected containsObject:p.identifier]) { allSelected = NO; break; }
     UIBarButtonItem *toggle = [[UIBarButtonItem alloc] initWithTitle:allSelected ? @"Select None" : @"Select All Tweaks"
                                                                style:UIBarButtonItemStylePlain target:self action:@selector(toggleAll)];
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
-    UIBarButtonItem *count = [[UIBarButtonItem alloc] initWithTitle:[NSString stringWithFormat:@"%lu selected", (unsigned long)_selected.count]
+    UIBarButtonItem *count = [[UIBarButtonItem alloc] initWithTitle:(_auto.count ? [NSString stringWithFormat:@"%lu selected + %lu needed", (unsigned long)_selected.count, (unsigned long)_auto.count]
+                                                                            : [NSString stringWithFormat:@"%lu selected", (unsigned long)_selected.count])
                                                               style:UIBarButtonItemStylePlain target:nil action:nil];
     count.enabled = NO;
     self.toolbarItems = @[toggle, flex, count];
@@ -562,8 +565,8 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     for (RWPackage *p in tweaks) if (![_selected containsObject:p.identifier]) { allSelected = NO; break; }
     if (allSelected) [_selected removeAllObjects];
     else for (RWPackage *p in tweaks) [_selected addObject:p.identifier];
-    [self.tableView reloadData];
     [self updateToolbar];
+    [self.tableView reloadData];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return MAX((NSInteger)_sections.count, 1); }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return _sections.count ? _sections[s].count : 0; }
@@ -575,6 +578,11 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if (!_sections.count || ![_titles[s] hasPrefix:@"Dependencies"]) return nil;
     return @"Needed by other installed packages. Each one is added to the backup automatically when something that needs it is backed up, so you don't have to select them.";
 }
+- (void)updateAuto {
+    NSMutableSet *a = [NSMutableSet setWithArray:[RWCore dependenciesOf:_selected.allObjects installed:_installed]];
+    [a minusSet:_selected];
+    _auto = a;
+}
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"p"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"p"];
     RWPackage *p = _sections[ip.section][ip.row];
@@ -582,9 +590,10 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     NSString *extra = p.isBase ? @" • core" : @"";
     c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", p.version, p.section.length ? p.section : p.identifier, extra];
     c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    BOOL on = [_selected containsObject:p.identifier];
-    c.imageView.image = [UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle"];
-    c.imageView.tintColor = on ? self.view.tintColor : UIColor.tertiaryLabelColor;
+    BOOL on = [_selected containsObject:p.identifier], pulled = !on && [_auto containsObject:p.identifier];
+    if (pulled) c.detailTextLabel.text = [c.detailTextLabel.text stringByAppendingString:@" • included automatically"];
+    c.imageView.image = [UIImage systemImageNamed:(on || pulled) ? @"checkmark.circle.fill" : @"circle"];
+    c.imageView.tintColor = on ? self.view.tintColor : pulled ? UIColor.systemGrayColor : UIColor.tertiaryLabelColor;
     c.accessoryType = UITableViewCellAccessoryDetailButton;   // ⓘ = package details
     return c;
 }
@@ -592,8 +601,8 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     [tv deselectRowAtIndexPath:ip animated:YES];
     NSString *ident = _sections[ip.section][ip.row].identifier;
     if ([_selected containsObject:ident]) [_selected removeObject:ident]; else [_selected addObject:ident];
-    [tv reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
     [self updateToolbar];
+    [tv reloadData];   // dependencies of the selection get their gray checkmark
 }
 - (void)tableView:(UITableView *)tv accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)ip {
     RWPackageDetailController *d = [RWPackageDetailController new];
@@ -822,7 +831,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         NSString *ident = _packages[ip.row][@"id"];
         if ([_chosen containsObject:ident]) [_chosen removeObject:ident]; else [_chosen addObject:ident];
     } else return;
-    [tv reloadSections:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(2, 3)] withRowAnimation:UITableViewRowAnimationNone];
+    [tv reloadData];   // reloading only some sections left doubled rows on screen
 }
 - (void)confirm {
     NSUInteger install = _prefsOnly ? 0 : [self toInstallCount];
