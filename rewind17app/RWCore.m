@@ -294,6 +294,10 @@ static BOOL RWIsAppPath(NSString *file) {
                     for (NSString *d in tweakDirs) if ([file hasPrefix:d] && file.length > d.length) { p.isTweak = YES; break; }
             }
         }
+        // cracks (iCleaner Pro Crack, Filza Crack...) are treated like apps: never dependencies
+        if (!p.isBase && ([ident.lowercaseString containsString:@"crack"] || [p.name.lowercaseString containsString:@"crack"])) {
+            p.hasApp = YES; p.isTweak = YES;
+        }
         out[ident] = p;
     }
     return out;
