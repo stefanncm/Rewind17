@@ -40,36 +40,12 @@ static void RWAskUserspaceReboot(UIViewController *vc, NSString *title, NSString
     [vc presentViewController:a animated:YES completion:nil];
 }
 
-// After a successful restore: the helper does a userspace reboot in 5 seconds; this popup counts down
-// and can cancel it. The helper doesn't depend on the app, so a respring meanwhile doesn't stop it.
-static void RWRebootCountdown(UIViewController *vc, NSString *title) {
-    NSString *token = [RWCore scheduleUserspaceRebootIn:5];
-    if (!token) {
-        RWAskUserspaceReboot(vc, title, @"Do a userspace reboot now so the tweaks and settings load?");
-        return;
-    }
-    __block int left = 5;
-    NSString *(^text)(void) = ^NSString *{
-        return [NSString stringWithFormat:@"Userspace reboot in %d…\nThe log is saved in Documents/rewind17/Logs.", left];
-    };
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:text() preferredStyle:UIAlertControllerStyleAlert];
-    __block NSTimer *timer = nil;
-    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
-        [timer invalidate]; timer = nil;
-        [RWCore cancelScheduledReboot:token];
-        RWAlert(vc, @"Reboot Cancelled", @"The tweaks and settings load after a userspace reboot. You can do it later from the Dopamine app.");
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Reboot Now" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        [timer invalidate]; timer = nil;
-        [RWCore rebootScheduledNow:token];
-    }]];
-    [vc presentViewController:a animated:YES completion:^{
-        timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
-            if (--left > 0) { a.message = text(); return; }
-            [t invalidate]; timer = nil;
-            a.message = @"Rebooting…";
-        }];
-    }];
+// After a successful restore: the helper does the userspace reboot right away. It doesn't depend on
+// the app, so a respring at that moment (some packages' daemons do one) can't stop it.
+static void RWRebootNow(UIViewController *vc) {
+    vc.title = @"Rebooting…";
+    if (![RWCore scheduleUserspaceRebootIn:0])
+        RWAskUserspaceReboot(vc, @"Restore Complete", @"Couldn't start the userspace reboot. Do it now so the tweaks and settings load?");
 }
 
 #pragma mark - Simple list (dependencies, preference files)
@@ -878,7 +854,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if (sources) [parts addObject:@"merge its sources"];
     if (prefs) [parts addObject:[NSString stringWithFormat:@"overwrite %lu preference file(s)", (unsigned long)[self chosenPrefs].count]];
     NSString *list = parts.count > 1 ? [[[parts subarrayWithRange:NSMakeRange(0, parts.count - 1)] componentsJoinedByString:@", "] stringByAppendingFormat:@" and %@", parts.lastObject] : parts.firstObject;
-    NSString *msg = [NSString stringWithFormat:@"%@%@ from this backup?\n\nWhen the restore finishes successfully, your device does a userspace reboot (5 second countdown, which you can cancel). Close Sileo first.",
+    NSString *msg = [NSString stringWithFormat:@"%@%@ from this backup?\n\n⚠️ When it's done, your device does a userspace reboot right away. Close Sileo and save anything open first.",
                      [[list substringToIndex:1] uppercaseString], [list substringFromIndex:1]];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Restore Backup" message:msg preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -913,12 +889,12 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         if (prefsOnly) log(@"Preferences only: nothing is installed.");
         BOOL ok = [RWCore restoreFromFolder:folder manifest:manifest packages:(ids.count ? ids : nil) prefs:prefs sources:sources log:log error:&err];
         [RWCore cleanWorkDir];
-        [RWCore loggerWritingTo:logPath ui:nil](ok ? @"\n✓ Done." : [NSString stringWithFormat:@"\n✗ %@", err ?: @"Failed."]);
+        [RWCore loggerWritingTo:logPath ui:nil](ok ? @"\n✓ Done. Userspace reboot now." : [NSString stringWithFormat:@"\n✗ %@", err ?: @"Failed."]);
         finish(ok, err, nil);
     };
     p.onFinish = ^(RWProgressController *vc, BOOL ok, NSString *message, NSString *path) {
         vc.title = ok ? @"Restored" : @"Restored with Problems";
-        if (ok) RWRebootCountdown(vc, @"Restore Complete");
+        if (ok) RWRebootNow(vc);
         else RWAskUserspaceReboot(vc, @"Restore Finished with Problems",
                                   [NSString stringWithFormat:@"%@\n\nNo automatic reboot, so you can read the log first. Do a userspace reboot anyway?", message ?: @""]);
     };

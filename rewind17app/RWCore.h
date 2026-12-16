@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.3.12"
+#define RW_VERSION @"1.3.13"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
