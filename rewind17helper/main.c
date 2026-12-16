@@ -7,6 +7,7 @@
 //   rewind17helper install <workdir>               apt-get update + install the lines of <workdir>/install.txt
 //   rewind17helper sources <srcdir>                copy *.sources / *.list into jbroot/etc/apt/sources.list.d
 //   rewind17helper prefs   <srcdir> jbroot|real    copy *.plist into a Preferences folder (owner mobile)
+//   rewind17helper reboot-in <seconds> <workdir>   userspace reboot after a wait; <workdir>/cancel stops it
 //   rewind17helper cfprefsd                        restart cfprefsd so restored preferences are read
 #include <ctype.h>
 #include <dirent.h>
@@ -520,20 +521,24 @@ static void guard_start(void) {
              "exec '%s' \"$@\"\n", uicache);
     bad |= write_script(dir, "uicache", body);
 
-    // only use them if they really run here
-    char test[PATH_MAX];
-    snprintf(test, sizeof(test), "%s/killall", dir);
-    char *argv[] = { "killall", "--rewind17-selftest", NULL };
-    if (bad || run(test, argv) != 42) {
-        printf("(Respring guard not available here; install scripts may restart SpringBoard.)\n");
+    // only use them if they really run here: tried the way install scripts call them, through the
+    // jailbreak's shell with the stand-ins first in PATH
+    static char guarded[16384];
+    char *before = gEnv[0];
+    snprintf(guarded, sizeof(guarded), "PATH=%s:%s", dir, before + 5);
+    gEnv[0] = guarded;
+    char *argv[] = { "sh", "-c", "killall --rewind17-selftest", NULL };
+    int rc = bad ? -9 : run(sh, argv);
+    if (rc != 42) {
+        gEnv[0] = before;
+        printf("(Respring guard not available here: test gave %d%s; install scripts may restart SpringBoard.)\n",
+               rc, bad ? ", couldn't write the stand-ins" : "");
         rm_rf(dir);
         gNotes[0] = 0;
         return;
     }
     snprintf(gShimDir, sizeof(gShimDir), "%s", dir);
-    static char guarded[16384];
-    snprintf(guarded, sizeof(guarded), "PATH=%s:%s", gShimDir, gEnv[0] + 5);
-    gEnv[0] = guarded;
+    printf("Respring guard on: install scripts can't restart SpringBoard during the restore.\n");
 }
 
 // After the install: say which packages asked for a respring, then remove the stand-ins.
@@ -822,6 +827,25 @@ static int cmd_reboot(void) {
     return 5;
 }
 
+// Userspace reboot after `seconds`, unless the app drops "cancel" into <workdir> first ("now" skips
+// the wait). Runs on its own, so a respring that closes the app in the meantime doesn't stop it.
+static int cmd_reboot_in(const char *secs, const char *workdir) {
+    int seconds = atoi(secs);
+    if (seconds < 0 || seconds > 60 || !valid_work_dir(workdir)) { fprintf(stderr, "bad arguments\n"); return 2; }
+    char cancel[PATH_MAX], now[PATH_MAX];
+    snprintf(cancel, sizeof(cancel), "%s/cancel", workdir);
+    snprintf(now, sizeof(now), "%s/now", workdir);
+    for (int t = 0; t < seconds * 4; t++) {
+        if (access(cancel, F_OK) == 0) { printf("cancelled\n"); rm_rf(workdir); return 0; }
+        if (access(now, F_OK) == 0) break;
+        usleep(250000);
+    }
+    if (access(cancel, F_OK) == 0) { printf("cancelled\n"); rm_rf(workdir); return 0; }
+    rm_rf(workdir);
+    sync();
+    return cmd_reboot();
+}
+
 // Copies everything this process prints to a log file too, through a small child process.
 // If the app reading our output goes away, the copy into the file goes on.
 static pid_t gTeePid = 0;
@@ -912,6 +936,7 @@ int main(int argc, char *argv[]) {
         end_log_copy();
         return rc;
     }
+    if (!strcmp(cmd, "reboot-in") && argc == 4) return cmd_reboot_in(argv[2], argv[3]);
     if (!strcmp(cmd, "sources") && argc == 3) return cmd_sources(argv[2]);
     if (!strcmp(cmd, "prefs") && argc == 4) return cmd_prefs(argv[2], argv[3]);
     if (!strcmp(cmd, "cfprefsd") && argc == 2) return cmd_cfprefsd();

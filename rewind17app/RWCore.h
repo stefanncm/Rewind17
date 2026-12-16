@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.3.11"
+#define RW_VERSION @"1.3.12"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
@@ -111,6 +111,11 @@ typedef void (^RWLog)(NSString *line);
 
 // Helper
 + (int)runHelper:(NSArray<NSString *> *)args log:(nullable RWLog)log;
+// Starts a userspace reboot in `seconds`, done by the helper (a respring can't stop it).
+// Returns the folder to pass to cancelScheduledReboot:/rebootScheduledNow:, nil if it couldn't start.
++ (nullable NSString *)scheduleUserspaceRebootIn:(int)seconds;
++ (void)cancelScheduledReboot:(NSString *)token;
++ (void)rebootScheduledNow:(NSString *)token;
 + (void)userspaceRebootWithCompletion:(void (^)(int code))failed;
 @end
 

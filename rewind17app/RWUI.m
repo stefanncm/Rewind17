@@ -40,35 +40,34 @@ static void RWAskUserspaceReboot(UIViewController *vc, NSString *title, NSString
     [vc presentViewController:a animated:YES completion:nil];
 }
 
-// After a successful restore: a userspace reboot after a short countdown, which Cancel stops.
+// After a successful restore: the helper does a userspace reboot in 5 seconds; this popup counts down
+// and can cancel it. The helper doesn't depend on the app, so a respring meanwhile doesn't stop it.
 static void RWRebootCountdown(UIViewController *vc, NSString *title) {
+    NSString *token = [RWCore scheduleUserspaceRebootIn:5];
+    if (!token) {
+        RWAskUserspaceReboot(vc, title, @"Do a userspace reboot now so the tweaks and settings load?");
+        return;
+    }
     __block int left = 5;
     NSString *(^text)(void) = ^NSString *{
         return [NSString stringWithFormat:@"Userspace reboot in %d…\nThe log is saved in Documents/rewind17/Logs.", left];
     };
     UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:text() preferredStyle:UIAlertControllerStyleAlert];
     __block NSTimer *timer = nil;
-    void (^reboot)(void) = ^{
-        [RWCore userspaceRebootWithCompletion:^(int code) {
-            RWAlert(vc, @"Userspace Reboot Failed",
-                    [NSString stringWithFormat:@"The helper couldn't do it (code %d). Open the Dopamine app and use Reboot Userspace instead.", code]);
-        }];
-    };
     [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
         [timer invalidate]; timer = nil;
+        [RWCore cancelScheduledReboot:token];
         RWAlert(vc, @"Reboot Cancelled", @"The tweaks and settings load after a userspace reboot. You can do it later from the Dopamine app.");
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Reboot Now" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
         [timer invalidate]; timer = nil;
-        reboot();
+        [RWCore rebootScheduledNow:token];
     }]];
     [vc presentViewController:a animated:YES completion:^{
         timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
-            left--;
-            if (left > 0) { a.message = text(); return; }
+            if (--left > 0) { a.message = text(); return; }
             [t invalidate]; timer = nil;
             a.message = @"Rebooting…";
-            reboot();
         }];
     }];
 }

@@ -736,6 +736,27 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+static NSString *RWStamp(NSDate *date);
+
++ (nullable NSString *)scheduleUserspaceRebootIn:(int)seconds {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [[self workDir] stringByAppendingPathComponent:[@"reboot-" stringByAppendingString:RWStamp([NSDate date])]];
+    [fm removeItemAtPath:dir error:nil];
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
+    // .running keeps cleanWorkDir away from it
+    [@"" writeToFile:[dir stringByAppendingPathComponent:@".running"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    if (![fm isExecutableFileAtPath:[self helperPath]]) return nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [self runHelper:@[@"reboot-in", @(seconds).stringValue, dir] log:nil];
+    });
+    return dir;
+}
++ (void)cancelScheduledReboot:(NSString *)token {
+    [@"" writeToFile:[token stringByAppendingPathComponent:@"cancel"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
+}
++ (void)rebootScheduledNow:(NSString *)token {
+    [@"" writeToFile:[token stringByAppendingPathComponent:@"now"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
+}
 + (void)userspaceRebootWithCompletion:(void (^)(int code))failed {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         int code = [self runHelper:@[@"reboot"] log:nil];
