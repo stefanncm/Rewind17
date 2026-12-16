@@ -176,11 +176,19 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     self.title = @"New Backup";
     _loading = YES;
     NSArray *sel = self.selected;
-    NSDictionary *inst = self.installed;
+    NSDictionary<NSString *, RWPackage *> *inst = self.installed;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray *deps = [RWCore dependenciesOf:sel installed:inst];
-        NSArray *prefs = [RWCore preferenceFilesFor:[sel arrayByAddingObjectsFromArray:deps]];
+        NSArray *added = [RWCore dependenciesOf:sel installed:inst];
+        NSArray *prefs = [RWCore preferenceFilesFor:[sel arrayByAddingObjectsFromArray:added]];
+        // Show by kind, not by how it got in: a dependency you ticked yourself is listed under Dependencies.
+        NSSet *needed = [RWCore idsNeededByOthers:inst];
+        NSMutableArray *tweaks = [NSMutableArray array], *deps = [NSMutableArray array];
+        for (NSString *i in sel) [([RWCore isDependency:inst[i] needed:needed] ? deps : tweaks) addObject:i];
+        for (NSString *i in added) if (![deps containsObject:i]) [deps addObject:i];
+        [deps sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            return [(inst[a].name ?: a) caseInsensitiveCompare:(inst[b].name ?: b)]; }];
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.selected = tweaks;
             self->_deps = deps;
             self->_prefs = prefs;
             self->_loading = NO;
@@ -200,8 +208,8 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
     NSString *wait = _loading ? @"…" : nil;
     if (ip.section == 0) {
-        c.textLabel.text = ip.row == 0 ? @"Selected" : @"Dependencies";
-        c.detailTextLabel.text = ip.row == 0 ? @(self.selected.count).stringValue : (wait ?: @(_deps.count).stringValue);
+        c.textLabel.text = ip.row == 0 ? @"Tweaks & Apps" : @"Dependencies";
+        c.detailTextLabel.text = wait ?: (ip.row == 0 ? @(self.selected.count).stringValue : @(_deps.count).stringValue);
         c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else if (ip.section == 1) {
         NSArray *titles = @[@".deb Files (offline restore)", @"Preferences", @"Sileo Sources"];
@@ -238,7 +246,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
             [rows addObject:@[p.name ?: i, [NSString stringWithFormat:@"%@ • %@", i, p.version ?: @""]]];
         }
         l.rows = rows;
-        l.title = ip.row == 0 ? @"Selected" : @"Dependencies";
+        l.title = ip.row == 0 ? @"Tweaks & Apps" : @"Dependencies";
         if (!rows.count) l.footer = @"None.";
         [self.navigationController pushViewController:l animated:YES];
     } else if (ip.section == 1 && ip.row == 1) {
@@ -467,15 +475,9 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc { [self refilter]; }
 
-// A package another installed package needs, and that is a library or was installed automatically
-// (AltList, CCSupport, Cephei, libSandy...). A tweak you installed yourself stays a tweak, even if add-ons need it.
-- (BOOL)isDependency:(RWPackage *)p {
-    if (p.isBase || p.hasApp || ![_needed containsObject:p.identifier]) return NO;   // apps (Filza...) are never dependencies
-    NSString *section = p.section.lowercaseString;
-    BOOL library = [section containsString:@"librar"] || [section containsString:@"develop"] || [section containsString:@"framework"] ||
-                   [section containsString:@"system"] || [p.identifier containsString:@".lib"] || [p.identifier hasPrefix:@"lib"];
-    return p.autoInstalled || library || !p.isTweak;
-}
+// Needed by another installed package (AltList, CCSupport, Cephei, libraries…), like HelloJailPort.
+// Apps (Filza, Airaw…) and jailbreak packages never count.
+- (BOOL)isDependency:(RWPackage *)p { return [RWCore isDependency:p needed:_needed]; }
 - (void)refilter {
     NSString *q = _search.searchBar.text.lowercaseString;
     BOOL all = _filter.selectedSegmentIndex == 1;
@@ -534,7 +536,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     if (!_sections.count || ![_titles[s] hasPrefix:@"Dependencies"]) return nil;
-    return @"Needed by other packages. They're added to the backup automatically when a tweak that needs them is backed up, so you don't have to select them.";
+    return @"Needed by other installed packages. Each one is added to the backup automatically when something that needs it is backed up, so you don't have to select them.";
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"p"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"p"];

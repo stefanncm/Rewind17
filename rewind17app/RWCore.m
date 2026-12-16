@@ -456,6 +456,10 @@ static NSDictionary<NSString *, NSArray *> *RWProvidesMap(NSDictionary<NSString 
     return out;
 }
 
++ (BOOL)isDependency:(RWPackage *)p needed:(NSSet<NSString *> *)needed {
+    return p && !p.isBase && !p.hasApp && !RWNeverBackUp(p) && [needed containsObject:p.identifier];
+}
+
 + (NSSet<NSString *> *)idsNeededByOthers:(NSDictionary<NSString *, RWPackage *> *)installed {
     NSDictionary *provides = RWProvidesMap(installed);
     NSMutableSet *out = [NSMutableSet set];
