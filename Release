@@ -1,37 +1,37 @@
 Architectures: iphoneos-arm64e iphoneos-arm64
 Codename: ios
 Components: main
-Date: Wed, 16 Dec 2026 05:17:59 +0000
+Date: Wed, 16 Dec 2026 06:40:11 +0000
 Description: Rewind17 - back up and restore tweaks, preferences and sources (Dopamine RootHide + rootless)
 Label: Rewind17
 Origin: Rewind17
 Suite: stable
 Version: 1.0
 MD5Sum:
- 8255998faad7cc6573af83bf94108a50             9050 Packages
- c8f70ec3e61b5904dd85c078ce48754d             1789 Packages.bz2
- c061b686e8ebb989effa2e59b1a09fdd             1543 Packages.gz
- 6800bb372ae7839e4d16ab0b317fb2cd             1484 Packages.xz
- 0faaa89410a2c5d9ad6f514c86d72bd0             1412 Packages.zst
- 62f4204bbe1a71f425609e074f650cca              282 Release
+ 23c456758fb903e08024ef48c3c29957             9050 Packages
+ c0f6bb93424a41f7c071230284d880ef             1788 Packages.bz2
+ f42ad4828fe1eb2be66f02c9ef7f3395             1547 Packages.gz
+ 92f2501271c267b2f5fc9df010121210             1488 Packages.xz
+ 18b308dfd802d8bce6798699c4264557             1418 Packages.zst
+ 518252c776f1e5f75b189bae606ebe21              282 Release
 SHA1:
- ca6057f0b7db5fe73411f7b483daee1b0ccfda7b             9050 Packages
- da2f6d31eb045c5abbe6c166b816856166384668             1789 Packages.bz2
- 628589aaadf2ec7891a6b3765d32d734bf3b3f0b             1543 Packages.gz
- 29e07c67db5a3936da8a836358c5b44b6dcfb5dc             1484 Packages.xz
- b71397b7dbf4096e1069638563e5424881f763b1             1412 Packages.zst
- a5bb029c37c403cb0d525873a7b2c8d2df0fc723              282 Release
+ de2f64407d63d63ac65a0f3a20f592e03889111f             9050 Packages
+ 6bd4a8748f1303a531f0e01c8a6ffd914c984c7a             1788 Packages.bz2
+ f021d572e1afc1182b5061f2a99c98dbb22628e1             1547 Packages.gz
+ a860bd9815ef5c39e9774aa38b1f1b0f2dd05b6d             1488 Packages.xz
+ 11478e06a102ca31574346cc1ff6d7e781c00679             1418 Packages.zst
+ 61473d7f487f9ab56d11d3a8f0526784a12778e4              282 Release
 SHA256:
- d25aaceb200201bd65d09641303ddaec8912f09c52c083baec5ab903f72f1aa8             9050 Packages
- 39f7cf1aa39b5af85b2783aed5bb60d6fad678b29c980b840c70dc6afa6198ae             1789 Packages.bz2
- 17666525986d855d88e317b1b4f5d42f5cc697a7a06c45c1fdd1b9e6949bf679             1543 Packages.gz
- 29e41a8bc18b29db737f9f7357203e7ea753479b13c3e46424c047970f079e4e             1484 Packages.xz
- ef2de943a1b4e051a191a05d255734a0631955a05b9dc3b9410d2ce859f507d1             1412 Packages.zst
- b5977fabadf76ad8b1275510dd34acd6236fcd2e86f713f1dec6ec35742c887c              282 Release
+ ab3063b047a7353dc3e6bd41e83510537012586ee48e651bc50a3f209da378d1             9050 Packages
+ f12c86f555f1652f6cc564fb3c1b254597f43bbf94bd6c1b8fb5a5c41cf671d4             1788 Packages.bz2
+ 3c8752815ff3e5c3758e109d422f871f7f3c12cc43d4640adccf539d5365793c             1547 Packages.gz
+ bb249b1aa7ed44c990316b08f769df6c0670b5c4c41176ee32d2ac1e47899c8f             1488 Packages.xz
+ 4fae9928c58ecdc400346ff29aec7535022b083a127a6c488b88d784979fd463             1418 Packages.zst
+ e2fdff895edc69135e5fcbd20beb17c22cf31ccad47c77dc05be91483428d5f5              282 Release
 SHA512:
- 3202c59cf4e1a95cdc95ac87bf5670e11a9e0d13187d6368781fba19f9bf88d646725ab6540e4ffba17ce87deec20058e99f08f917bf8c6ba89aa4800e4a4923             9050 Packages
- 57d652b1dbaf64884b80440413f09f87b1d5eb405e1d4bd07f2d0243871b7ead1ad4f132e66efb78ec0a8265df309666cddc46f92cd1c1a19fd55b024738344b             1789 Packages.bz2
- a06a682168ac314f4b2c1b52c3bd4050e60a0bc63e4b527c07b7758b9c5977bd94bc9458f3c4736fa2d4337e709f8ea54e5b7a000cbe8aeca5509247fed215c5             1543 Packages.gz
- c9a11d806616fb9be0daf117f3ef29cd3143ee2556e10017d8117547ec8b370802c56b07374a49ec19a8f1cabf82fed61b61ec2e07d7fa3bc1d51eafce15a5ec             1484 Packages.xz
- a991aee85ede03ab0871d7a51d1725600e9158c904807116ae15a1e381605ee0403f3afc27f76e8bb8ac777003003d17872472de99fa2657e2a9a314fe046695             1412 Packages.zst
- 09f1947698732a697d86eade7e9b39a6576d24d74c1e004c8278fc7a87f1978a9be60378133d469039c416379723b66b0f38b146bd3b9f10d4844a7f849944b5              282 Release
+ b1f608ce51cd65fd7bbe5269afbaef88fbce5a9377b078597633368d652450902fde881517a2f07a0197cc831a3eda74aa033c9e8023af2340a10a81e5a74405             9050 Packages
+ 1cc2546efd307403a6f56fc2451d04dcea18b195c966b8cd76d9ef3f34392a4600e6e87991c56328de5e0c31e733dc55255020977b12e604d2906ce8810b5a22             1788 Packages.bz2
+ 1e8f554ddb9ef557579ad89cfd6232e0b256f915b6d27e5f2fd80e222f3bf0cd26ec359f569dfc46dc057870cb13cd3c924ef7440ecca0cdbbcdeabf9fc5f485             1547 Packages.gz
+ 7d896aab8d63664b8def7a09ea2337a7820b5d69dfb891be1a5ef94bb820b5f0284fa02fbf0ebaeb7a1a1aa84b337aa2b5109613463673c8ce2ea938f95f0022             1488 Packages.xz
+ f83806d2dd91fa904f3d04c50a481777cf77dc41ea3f7c8448785c7f3f6645575189a75faf468bb53ac04c47732c7b6f331b6689896fd68a6d61e60ef1715d1c             1418 Packages.zst
+ e78f4ef8329831bb84e02170b4c0d00d069d2fe940549d76771bf6115d491ce8e5e278c76bf4c05fca805bdddd9372a6e15d4d7165d44a6b377516ec1611f12d              282 Release
