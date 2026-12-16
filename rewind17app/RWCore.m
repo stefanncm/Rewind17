@@ -267,12 +267,12 @@ static NSSet<NSString *> *RWAutoInstalled(void) {
     return out;
 }
 
-// An app bundle anywhere in an Applications folder: /Applications/Filza.app/...
+// An app bundle anywhere in the package: /Applications/Filza.app/..., /Library/Airaw/Airaw.app/...
+// (.appex extensions and .bundle settings panes don't count)
 static BOOL RWIsAppPath(NSString *file) {
-    NSRange r = [file rangeOfString:@"/Applications/"];
-    if (r.location == NSNotFound) return NO;
-    NSArray *parts = [[file substringFromIndex:NSMaxRange(r)] pathComponents];
-    return parts.count && [parts.firstObject hasSuffix:@".app"];
+    for (NSString *part in file.pathComponents)
+        if (part.length > 4 && [part.lowercaseString hasSuffix:@".app"]) return YES;
+    return NO;
 }
 
 + (NSDictionary<NSString *, RWPackage *> *)installedPackages {
@@ -314,8 +314,10 @@ static BOOL RWIsAppPath(NSString *file) {
                     for (NSString *d in tweakDirs) if ([file hasPrefix:d] && file.length > d.length) { p.isTweak = YES; break; }
             }
         }
-        // cracks (iCleaner Pro Crack, Filza Crack...) are treated like apps: never dependencies
-        if (!p.isBase && ([ident.lowercaseString containsString:@"crack"] || [p.name.lowercaseString containsString:@"crack"])) {
+        // cracks (iCleaner Pro Crack, Filza Crack...) and packages filed under Applications are treated like apps
+        NSString *sect = p.section.lowercaseString;
+        if (!p.isBase && ([ident.lowercaseString containsString:@"crack"] || [p.name.lowercaseString containsString:@"crack"] ||
+                          [sect hasPrefix:@"app"] || [sect isEqualToString:@"applications"])) {
             p.hasApp = YES; p.isTweak = YES;
         }
         out[ident] = p;
