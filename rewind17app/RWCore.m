@@ -281,7 +281,10 @@ static BOOL RWIsAppPath(NSString *file) {
     NSSet *autos = RWAutoInstalled();
     NSArray *tweakDirs = @[@"/Library/MobileSubstrate/DynamicLibraries/", @"/Library/TweakInject/", @"/usr/lib/TweakInject/",
                            @"/Library/PreferenceBundles/", @"/Library/PreferenceLoader/", @"/Library/Themes/",
-                           @"/Applications/", @"/Library/Application Support/", @"/Library/Frameworks/"];
+                           @"/Applications/", @"/Library/Application Support/", @"/Library/Frameworks/",
+                           // Control Center modules (CCSupport toggles, CCDND...), widgets and switches
+                           @"/Library/ControlCenter/Bundles/", @"/Library/ControlCenter/", @"/Library/Activator/",
+                           @"/Library/Flipswitch/", @"/Library/SnowBoard/", @"/Library/LaunchDaemons/"];
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     for (NSString *para in [status componentsSeparatedByString:@"\n\n"]) {
         NSDictionary<NSString *, NSString *> *f = RWParseFields(para);
