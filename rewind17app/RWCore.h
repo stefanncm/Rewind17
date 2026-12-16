@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.3.1"
+#define RW_VERSION @"1.3.2"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
@@ -21,6 +21,7 @@ typedef void (^RWLog)(NSString *line);
 @property (nonatomic, assign) BOOL isBase;                 // bootstrap / jailbreak core: never repacked
 @property (nonatomic, assign) BOOL isTweak;                // installs tweak, prefs, theme or app files
 @property (nonatomic, assign) BOOL autoInstalled;          // apt marked it as a dependency
+@property (nonatomic, assign) BOOL hasApp;                 // installs an app in /Applications
 // [[alt1, alt2], [dep2], ...] package names from Pre-Depends + Depends
 - (NSArray<NSArray<NSString *> *> *)dependencyGroups;
 @end

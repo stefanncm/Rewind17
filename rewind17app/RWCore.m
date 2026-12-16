@@ -251,6 +251,14 @@ static NSSet<NSString *> *RWAutoInstalled(void) {
     return out;
 }
 
+// An app bundle anywhere in an Applications folder: /Applications/Filza.app/...
+static BOOL RWIsAppPath(NSString *file) {
+    NSRange r = [file rangeOfString:@"/Applications/"];
+    if (r.location == NSNotFound) return NO;
+    NSArray *parts = [[file substringFromIndex:NSMaxRange(r)] pathComponents];
+    return parts.count && [parts.firstObject hasSuffix:@".app"];
+}
+
 + (NSDictionary<NSString *, RWPackage *> *)installedPackages {
     NSString *status = [NSString stringWithContentsOfFile:[self jb:@"/var/lib/dpkg/status"] encoding:NSUTF8StringEncoding error:nil];
     status = [status stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
@@ -281,8 +289,9 @@ static NSSet<NSString *> *RWAutoInstalled(void) {
                    [p.maintainer rangeOfString:@"Procursus" options:NSCaseInsensitiveSearch].location != NSNotFound;
         if (!p.isBase) {
             for (NSString *file in [self filesOfPackage:ident]) {
-                for (NSString *d in tweakDirs) if ([file hasPrefix:d] && file.length > d.length) { p.isTweak = YES; break; }
-                if (p.isTweak) break;
+                if (RWIsAppPath(file)) { p.hasApp = YES; p.isTweak = YES; break; }   // Filza, Airaw...
+                if (!p.isTweak)
+                    for (NSString *d in tweakDirs) if ([file hasPrefix:d] && file.length > d.length) { p.isTweak = YES; break; }
             }
         }
         out[ident] = p;

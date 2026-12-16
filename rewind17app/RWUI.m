@@ -322,7 +322,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if ([f[@"Author"] length]) [info addObject:[self row:@"Author" detail:f[@"Author"] color:nil target:nil]];
     if ([f[@"Installed-Size"] length])
         [info addObject:[self row:@"Installed size" detail:[RWCore sizeString:(unsigned long long)[f[@"Installed-Size"] longLongValue] * 1024] color:nil target:nil]];
-    NSString *kind = p.isBase ? @"Part of the jailbreak" : p.isTweak ? @"Tweak / app" : @"Package";
+    NSString *kind = p.isBase ? @"Part of the jailbreak" : p.hasApp ? @"App" : p.isTweak ? @"Tweak" : @"Package";
     if (p.autoInstalled) kind = [kind stringByAppendingString:@" • installed as a dependency"];
     [info addObject:[self row:@"Kind" detail:kind color:nil target:nil]];
     [_titles addObject:@"Package"];
@@ -470,7 +470,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 // A package another installed package needs, and that is a library or was installed automatically
 // (AltList, CCSupport, Cephei, libSandy...). A tweak you installed yourself stays a tweak, even if add-ons need it.
 - (BOOL)isDependency:(RWPackage *)p {
-    if (p.isBase || ![_needed containsObject:p.identifier]) return NO;
+    if (p.isBase || p.hasApp || ![_needed containsObject:p.identifier]) return NO;   // apps (Filza...) are never dependencies
     NSString *section = p.section.lowercaseString;
     BOOL library = [section containsString:@"librar"] || [section containsString:@"develop"] || [section containsString:@"framework"] ||
                    [section containsString:@"system"] || [p.identifier containsString:@".lib"] || [p.identifier hasPrefix:@"lib"];
