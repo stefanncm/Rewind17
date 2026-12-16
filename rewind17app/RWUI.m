@@ -430,7 +430,9 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 
 @implementation RWPickerController {
     NSDictionary<NSString *, RWPackage *> *_installed;
-    NSArray<RWPackage *> *_shown;
+    NSSet<NSString *> *_needed;                 // ids another installed package depends on
+    NSArray<NSString *> *_titles;               // section titles
+    NSArray<NSArray<RWPackage *> *> *_sections; // Tweaks, Dependencies (, Other packages)
     NSMutableSet<NSString *> *_selected;
     UISegmentedControl *_filter;
     UISearchController *_search;
@@ -451,6 +453,7 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Next" style:UIBarButtonItemStyleDone target:self action:@selector(next)];
     self.tableView.rowHeight = 58;
     _installed = [RWCore installedPackages];
+    _needed = [RWCore idsNeededByOthers:_installed];
     [self refilter];
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -463,25 +466,49 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     self.navigationController.toolbarHidden = YES;
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)sc { [self refilter]; }
+
+// A package another installed package needs, and that is a library or was installed automatically
+// (AltList, CCSupport, Cephei, libSandy...). A tweak you installed yourself stays a tweak, even if add-ons need it.
+- (BOOL)isDependency:(RWPackage *)p {
+    if (p.isBase || ![_needed containsObject:p.identifier]) return NO;
+    NSString *section = p.section.lowercaseString;
+    BOOL library = [section containsString:@"librar"] || [section containsString:@"develop"] || [section containsString:@"framework"] ||
+                   [section containsString:@"system"] || [p.identifier containsString:@".lib"] || [p.identifier hasPrefix:@"lib"];
+    return p.autoInstalled || library || !p.isTweak;
+}
 - (void)refilter {
     NSString *q = _search.searchBar.text.lowercaseString;
     BOOL all = _filter.selectedSegmentIndex == 1;
-    NSMutableArray *out = [NSMutableArray array];
+    NSMutableArray *tweaks = [NSMutableArray array], *deps = [NSMutableArray array], *other = [NSMutableArray array];
     for (RWPackage *p in _installed.allValues) {
-        if (!all && (p.isBase || !p.isTweak)) continue;
         if (q.length && [p.name.lowercaseString rangeOfString:q].location == NSNotFound &&
             [p.identifier rangeOfString:q].location == NSNotFound) continue;
-        [out addObject:p];
+        if ([self isDependency:p]) [deps addObject:p];
+        else if (!p.isBase && p.isTweak) [tweaks addObject:p];
+        else if (all) [other addObject:p];
     }
-    [out sortUsingComparator:^NSComparisonResult(RWPackage *a, RWPackage *b) { return [a.name caseInsensitiveCompare:b.name]; }];
-    _shown = out;
+    NSComparator byName = ^NSComparisonResult(RWPackage *a, RWPackage *b) { return [a.name caseInsensitiveCompare:b.name]; };
+    [tweaks sortUsingComparator:byName];
+    [deps sortUsingComparator:byName];
+    [other sortUsingComparator:byName];
+    NSMutableArray *titles = [NSMutableArray array], *sections = [NSMutableArray array];
+    if (tweaks.count) { [titles addObject:[NSString stringWithFormat:@"Tweaks (%lu)", (unsigned long)tweaks.count]]; [sections addObject:tweaks]; }
+    if (deps.count) { [titles addObject:[NSString stringWithFormat:@"Dependencies (%lu)", (unsigned long)deps.count]]; [sections addObject:deps]; }
+    if (other.count) { [titles addObject:[NSString stringWithFormat:@"Jailbreak & other packages (%lu)", (unsigned long)other.count]]; [sections addObject:other]; }
+    _titles = titles;
+    _sections = sections;
     [self.tableView reloadData];
     [self updateToolbar];
 }
+- (NSArray<RWPackage *> *)tweakRows {
+    for (NSUInteger i = 0; i < _titles.count; i++) if ([_titles[i] hasPrefix:@"Tweaks"]) return _sections[i];
+    return @[];
+}
 - (void)updateToolbar {
-    BOOL allShownSelected = _shown.count > 0;
-    for (RWPackage *p in _shown) if (![_selected containsObject:p.identifier]) { allShownSelected = NO; break; }
-    UIBarButtonItem *toggle = [[UIBarButtonItem alloc] initWithTitle:allShownSelected ? @"Select None" : @"Select All"
+    NSArray *tweaks = [self tweakRows];
+    BOOL allSelected = tweaks.count > 0;
+    for (RWPackage *p in tweaks) if (![_selected containsObject:p.identifier]) { allSelected = NO; break; }
+    UIBarButtonItem *toggle = [[UIBarButtonItem alloc] initWithTitle:allSelected ? @"Select None" : @"Select All Tweaks"
                                                                style:UIBarButtonItemStylePlain target:self action:@selector(toggleAll)];
     UIBarButtonItem *flex = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
     UIBarButtonItem *count = [[UIBarButtonItem alloc] initWithTitle:[NSString stringWithFormat:@"%lu selected", (unsigned long)_selected.count]
@@ -491,24 +518,29 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     self.navigationItem.rightBarButtonItem.enabled = _selected.count > 0;
 }
 - (void)toggleAll {
-    BOOL allShownSelected = _shown.count > 0;
-    for (RWPackage *p in _shown) if (![_selected containsObject:p.identifier]) { allShownSelected = NO; break; }
-    for (RWPackage *p in _shown) {
-        if (allShownSelected) [_selected removeObject:p.identifier];
-        else [_selected addObject:p.identifier];
-    }
+    NSArray *tweaks = [self tweakRows];
+    BOOL allSelected = tweaks.count > 0;
+    for (RWPackage *p in tweaks) if (![_selected containsObject:p.identifier]) { allSelected = NO; break; }
+    if (allSelected) [_selected removeAllObjects];
+    else for (RWPackage *p in tweaks) [_selected addObject:p.identifier];
     [self.tableView reloadData];
     [self updateToolbar];
 }
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return _shown.count; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return MAX((NSInteger)_sections.count, 1); }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return _sections.count ? _sections[s].count : 0; }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
-    return _shown.count ? nil : (_installed.count ? @"No packages match." : @"Couldn't read the dpkg status file.");
+    if (!_sections.count) return _installed.count ? @"No packages match." : @"Couldn't read the dpkg status file.";
+    return _titles[s];
+}
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
+    if (!_sections.count || ![_titles[s] hasPrefix:@"Dependencies"]) return nil;
+    return @"Needed by other packages. They're added to the backup automatically when a tweak that needs them is backed up, so you don't have to select them.";
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"p"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"p"];
-    RWPackage *p = _shown[ip.row];
+    RWPackage *p = _sections[ip.section][ip.row];
     c.textLabel.text = p.name;
-    NSString *extra = p.isBase ? @" • core" : (p.autoInstalled ? @" • dependency" : @"");
+    NSString *extra = p.isBase ? @" • core" : @"";
     c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", p.version, p.section.length ? p.section : p.identifier, extra];
     c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     BOOL on = [_selected containsObject:p.identifier];
@@ -519,14 +551,14 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
-    NSString *ident = _shown[ip.row].identifier;
+    NSString *ident = _sections[ip.section][ip.row].identifier;
     if ([_selected containsObject:ident]) [_selected removeObject:ident]; else [_selected addObject:ident];
     [tv reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
     [self updateToolbar];
 }
 - (void)tableView:(UITableView *)tv accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)ip {
     RWPackageDetailController *d = [RWPackageDetailController new];
-    d.package = _shown[ip.row];
+    d.package = _sections[ip.section][ip.row];
     d.installed = _installed;
     [self.navigationController pushViewController:d animated:YES];
 }

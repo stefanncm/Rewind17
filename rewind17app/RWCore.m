@@ -447,6 +447,29 @@ static NSDictionary<NSString *, NSArray *> *RWProvidesMap(NSDictionary<NSString 
     return out;
 }
 
++ (NSSet<NSString *> *)idsNeededByOthers:(NSDictionary<NSString *, RWPackage *> *)installed {
+    NSDictionary *provides = RWProvidesMap(installed);
+    NSMutableSet *out = [NSMutableSet set];
+    for (RWPackage *q in installed.allValues) {
+        for (NSString *field in @[@"Pre-Depends", @"Depends"]) {
+            for (NSString *group in [q.fields[field] componentsSeparatedByString:@","]) {
+                for (NSString *alt in [group componentsSeparatedByString:@"|"]) {
+                    NSString *n, *op, *v;
+                    RWParseAlt(alt, &n, &op, &v);
+                    if (!n.length) continue;
+                    if (installed[n] && ![n isEqualToString:q.identifier]) { [out addObject:n]; break; }
+                    NSArray *pv = provides[n];
+                    if (pv.count) {
+                        for (NSArray *e in pv) if (![e[0] isEqualToString:q.identifier]) [out addObject:e[0]];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
 static void RWCollectDefaults(id obj, NSMutableSet *out) {
     if ([obj isKindOfClass:NSDictionary.class]) {
         [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {

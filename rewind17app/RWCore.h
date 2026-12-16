@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.3.0"
+#define RW_VERSION @"1.3.1"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
@@ -61,6 +61,8 @@ typedef void (^RWLog)(NSString *line);
 + (NSArray<RWRelation *> *)relations:(NSString *)field ofPackage:(RWPackage *)p installed:(NSDictionary<NSString *, RWPackage *> *)installed;
 // Installed packages whose Depends/Pre-Depends need p (by its name or a name it provides): @[@{package, field, via}]
 + (NSArray<NSDictionary *> *)packagesNeeding:(RWPackage *)p installed:(NSDictionary<NSString *, RWPackage *> *)installed;
+// Ids of installed packages that another installed package depends on (directly or through Provides)
++ (NSSet<NSString *> *)idsNeededByOthers:(NSDictionary<NSString *, RWPackage *> *)installed;
 // Debian version comparison (<0, 0, >0)
 + (int)compareVersion:(NSString *)a with:(NSString *)b;
 // Preference files of the packages: @[@{domain, path, location(jbroot|real)}]
