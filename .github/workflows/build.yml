@@ -68,7 +68,7 @@ jobs:
           done
           [ "$(ls out/*_iphoneos-arm64e.deb | wc -l)" -eq 1 ] || { echo "missing roothide deb"; exit 1; }
           [ "$(ls out/*_iphoneos-arm64.deb | wc -l)" -eq 1 ] || { echo "missing rootless deb"; exit 1; }
-          ! dpkg-deb -c out/*.deb | grep -q "Rewind17.app" || { echo "old Rewind17.app folder still in a deb"; exit 1; }
+          for f in out/*.deb; do ! dpkg-deb -c "$f" | grep -q "Rewind17.app" || { echo "old Rewind17.app folder still in $f"; exit 1; }; done
           dpkg-deb -c out/*_iphoneos-arm64.deb | grep -qE '(^|[ /.])var/jb/Applications/rewind17.app/rewind17$' || { echo "rootless deb is not under /var/jb"; exit 1; }
           dpkg-deb -c out/*_iphoneos-arm64.deb | grep 'rewind17helper$' | grep -q '^-rwsr' || { echo "rootless helper is not setuid"; exit 1; }
           dpkg-deb -c out/*_iphoneos-arm64e.deb | grep 'rewind17helper$' | grep -q '^-rwsr' || { echo "roothide helper is not setuid"; exit 1; }
