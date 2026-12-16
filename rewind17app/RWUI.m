@@ -624,7 +624,8 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     NSDictionary<NSString *, RWPackage *> *_installed;
     NSMutableSet<NSString *> *_chosen;
     NSArray<NSDictionary *> *_packages;
-    BOOL _doPrefs, _doSources;
+    BOOL _doPrefs, _doSources, _prefsOnly;
+    NSDictionary<NSString *, NSNumber *> *_prefCount;   // package id -> preference files in the backup
     NSString *_loadError;
 }
 - (instancetype)init { return [super initWithStyle:UITableViewStyleInsetGrouped]; }
@@ -657,8 +658,14 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     for (NSDictionary *e in manifest[@"packages"]) {
         if (![e isKindOfClass:NSDictionary.class] || ![e[@"id"] isKindOfClass:NSString.class]) continue;
         [pkgs addObject:e];
-        if (!installed[e[@"id"]]) [_chosen addObject:e[@"id"]];
+        [_chosen addObject:e[@"id"]];   // everything checked: missing ones install, installed ones get their preferences back
     }
+    NSMutableDictionary *counts = [NSMutableDictionary dictionary];
+    for (NSDictionary *e in pkgs) {
+        NSUInteger n = [RWCore prefsIn:manifest forPackages:[NSSet setWithObject:e[@"id"]]].count;
+        if (n) counts[e[@"id"]] = @(n);
+    }
+    _prefCount = counts;
     [pkgs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [(a[@"name"] ?: a[@"id"]) caseInsensitiveCompare:(b[@"name"] ?: b[@"id"])];
     }];
@@ -688,29 +695,45 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     }
     return w;
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _manifest ? 4 : 1; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return _manifest ? 5 : 1; }
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     if (!_manifest) return 1;
     if (s == 0) return 3;
     if (s == 1) return [self warnings].count;
-    if (s == 2) return 2;
+    if (s == 2) return 3;
+    if (s == 3) return _packages.count ? 1 : 0;
     return _packages.count;
+}
+- (NSUInteger)toInstallCount {
+    NSUInteger n = 0;
+    for (NSString *i in _chosen) if (!_installed[i]) n++;
+    return n;
+}
+- (BOOL)allChosen { return _chosen.count == _packages.count; }
+- (NSArray<NSDictionary *> *)chosenPrefs {
+    // every package checked: all of the backup's preference files, also ones no package claims
+    if ([self allChosen]) return [_manifest[@"prefs"] isKindOfClass:NSArray.class] ? _manifest[@"prefs"] : @[];
+    return [RWCore prefsIn:_manifest forPackages:_chosen];
 }
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)s {
     if (!_manifest) return nil;
     if (s == 0) return @"Backup";
     if (s == 1) return [self warnings].count ? @"Warnings" : nil;
     if (s == 2) return @"Restore";
-    return [NSString stringWithFormat:@"Packages (%lu to install)", (unsigned long)_chosen.count];
+    if (s == 3) return nil;
+    return _prefsOnly ? [NSString stringWithFormat:@"Packages (%lu checked)", (unsigned long)_chosen.count]
+                      : [NSString stringWithFormat:@"Packages (%lu to install)", (unsigned long)[self toInstallCount]];
 }
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
     if (!_manifest) return nil;
-    if (s == 2) return @"Sources are merged with yours (nothing is removed). Preferences overwrite the current files of the same name.";
-    if (s == 3) return @"Packages that are already installed are skipped. Close Sileo before restoring.";
+    if (s == 2) return _prefsOnly
+        ? @"Only the preferences of the checked packages are restored. Nothing is installed and sources aren't touched."
+        : @"Checked packages that are missing are installed; checked packages you already have get their preferences back. Sources are merged with yours (nothing is removed). Preferences overwrite the current files of the same name.";
+    if (s == 4) return @"Close Sileo before restoring.";
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:(ip.section == 3 ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1) reuseIdentifier:nil];
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:(ip.section == 4 ? UITableViewCellStyleSubtitle : UITableViewCellStyleValue1) reuseIdentifier:nil];
     c.selectionStyle = UITableViewCellSelectionStyleNone;
     c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
     if (!_manifest) {
@@ -732,46 +755,89 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         c.textLabel.text = [self warnings][ip.row];
         c.textLabel.numberOfLines = 0;
         c.textLabel.textColor = UIColor.systemOrangeColor;
+    } else if (ip.section == 2 && ip.row == 0) {
+        UISegmentedControl *mode = [[UISegmentedControl alloc] initWithItems:@[@"Checked Items", @"Preferences Only"]];
+        mode.selectedSegmentIndex = _prefsOnly ? 1 : 0;
+        [mode addTarget:self action:@selector(modeChanged:) forControlEvents:UIControlEventValueChanged];
+        mode.translatesAutoresizingMaskIntoConstraints = NO;
+        [c.contentView addSubview:mode];
+        [NSLayoutConstraint activateConstraints:@[
+            [mode.leadingAnchor constraintEqualToAnchor:c.contentView.layoutMarginsGuide.leadingAnchor],
+            [mode.trailingAnchor constraintEqualToAnchor:c.contentView.layoutMarginsGuide.trailingAnchor],
+            [mode.topAnchor constraintEqualToAnchor:c.contentView.topAnchor constant:8],
+            [mode.bottomAnchor constraintEqualToAnchor:c.contentView.bottomAnchor constant:-8]]];
     } else if (ip.section == 2) {
         UISwitch *sw = [UISwitch new];
         sw.tag = ip.row;
         [sw addTarget:self action:@selector(toggled:) forControlEvents:UIControlEventValueChanged];
-        if (ip.row == 0) {
+        if (ip.row == 1) {
             c.textLabel.text = [NSString stringWithFormat:@"Sources (%lu files)", (unsigned long)[_manifest[@"sources"] count]];
-            sw.on = _doSources; sw.enabled = [_manifest[@"sources"] count] > 0;
+            sw.on = _doSources && !_prefsOnly;
+            sw.enabled = [_manifest[@"sources"] count] > 0 && !_prefsOnly;
         } else {
-            c.textLabel.text = [NSString stringWithFormat:@"Preferences (%lu files)", (unsigned long)[_manifest[@"prefs"] count]];
-            sw.on = _doPrefs; sw.enabled = [_manifest[@"prefs"] count] > 0;
+            NSUInteger n = [self chosenPrefs].count, total = [_manifest[@"prefs"] count];
+            c.textLabel.text = @"Preferences";
+            c.detailTextLabel.text = [NSString stringWithFormat:@"%lu of %lu files", (unsigned long)n, (unsigned long)total];
+            sw.on = _doPrefs || _prefsOnly;
+            sw.enabled = total > 0 && !_prefsOnly;
         }
+        if (!sw.enabled) c.textLabel.textColor = UIColor.secondaryLabelColor;
         c.accessoryView = sw;
+    } else if (ip.section == 3) {
+        c.textLabel.text = [self allChosen] ? @"Uncheck All" : @"Check All";
+        c.textLabel.textColor = self.view.tintColor;
+        c.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else {
         NSDictionary *e = _packages[ip.row];
         RWPackage *have = _installed[e[@"id"]];
+        BOOL on = [_chosen containsObject:e[@"id"]];
+        NSUInteger prefs = [_prefCount[e[@"id"]] unsignedIntegerValue];
         c.textLabel.text = e[@"name"] ?: e[@"id"];
         NSString *how = have ? [NSString stringWithFormat:@"installed (%@)", have.version]
                       : (!e[@"deb"] || ![RWCore debsFitThisJailbreak:_manifest]) ? @"from sources"
                       : [e[@"debMissingFiles"] intValue] > 0 ? [NSString stringWithFormat:@"offline .deb, %d files missing", [e[@"debMissingFiles"] intValue]]
                       : @"offline .deb";
-        c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@", e[@"version"] ?: @"", how, [e[@"selected"] boolValue] ? @"" : @" • dependency"];
-        if (have) { c.textLabel.textColor = UIColor.secondaryLabelColor; }
-        else { c.selectionStyle = UITableViewCellSelectionStyleDefault; }
-        c.accessoryType = [_chosen containsObject:e[@"id"]] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+        if (_prefsOnly) how = prefs ? [NSString stringWithFormat:@"%lu preference file%@", (unsigned long)prefs, prefs == 1 ? @"" : @"s"] : @"no preference files";
+        NSString *extra = (!_prefsOnly && prefs) ? [NSString stringWithFormat:@" • %lu pref%@", (unsigned long)prefs, prefs == 1 ? @"" : @"s"] : @"";
+        c.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@%@%@", e[@"version"] ?: @"", how, extra, [e[@"selected"] boolValue] ? @"" : @" • dependency"];
+        c.detailTextLabel.numberOfLines = 0;
+        if (have && !_prefsOnly) c.textLabel.textColor = UIColor.secondaryLabelColor;
+        c.selectionStyle = UITableViewCellSelectionStyleDefault;
+        c.accessoryType = on ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     }
     return c;
 }
-- (void)toggled:(UISwitch *)sw { if (sw.tag == 0) _doSources = sw.on; else _doPrefs = sw.on; }
+- (void)modeChanged:(UISegmentedControl *)seg {
+    _prefsOnly = seg.selectedSegmentIndex == 1;
+    [self.tableView reloadData];
+}
+- (void)toggled:(UISwitch *)sw { if (sw.tag == 1) _doSources = sw.on; else _doPrefs = sw.on; }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
-    if (!_manifest || ip.section != 3) return;
-    NSString *ident = _packages[ip.row][@"id"];
-    if (_installed[ident]) return;
-    if ([_chosen containsObject:ident]) [_chosen removeObject:ident]; else [_chosen addObject:ident];
-    [tv reloadSections:[NSIndexSet indexSetWithIndex:3] withRowAnimation:UITableViewRowAnimationNone];
+    if (!_manifest) return;
+    if (ip.section == 3) {
+        if ([self allChosen]) [_chosen removeAllObjects];
+        else for (NSDictionary *e in _packages) [_chosen addObject:e[@"id"]];
+    } else if (ip.section == 4) {
+        NSString *ident = _packages[ip.row][@"id"];
+        if ([_chosen containsObject:ident]) [_chosen removeObject:ident]; else [_chosen addObject:ident];
+    } else return;
+    [tv reloadSections:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(2, 3)] withRowAnimation:UITableViewRowAnimationNone];
 }
 - (void)confirm {
-    if (!_chosen.count && !_doPrefs && !_doSources) { RWAlert(self, @"Restore", @"Nothing is selected to restore."); return; }
-    NSString *msg = [NSString stringWithFormat:@"Install %lu package(s)%@%@ from this backup?", (unsigned long)_chosen.count,
-                     _doSources ? @", merge its sources" : @"", _doPrefs ? @" and overwrite preferences" : @""];
+    NSUInteger install = _prefsOnly ? 0 : [self toInstallCount];
+    BOOL prefs = (_prefsOnly || _doPrefs) && [self chosenPrefs].count > 0;
+    BOOL sources = !_prefsOnly && _doSources && [_manifest[@"sources"] count] > 0;
+    if (!install && !prefs && !sources) {
+        RWAlert(self, @"Restore", _prefsOnly ? @"None of the checked packages have preference files in this backup." : @"Nothing is selected to restore.");
+        return;
+    }
+    NSMutableArray *parts = [NSMutableArray array];
+    if (install) [parts addObject:[NSString stringWithFormat:@"install %lu package(s)", (unsigned long)install]];
+    if (sources) [parts addObject:@"merge its sources"];
+    if (prefs) [parts addObject:[NSString stringWithFormat:@"overwrite %lu preference file(s)", (unsigned long)[self chosenPrefs].count]];
+    NSString *list = parts.count > 1 ? [[[parts subarrayWithRange:NSMakeRange(0, parts.count - 1)] componentsJoinedByString:@", "] stringByAppendingFormat:@" and %@", parts.lastObject] : parts.firstObject;
+    NSString *msg = [NSString stringWithFormat:@"%@%@ from this backup?", [[list substringToIndex:1] uppercaseString], [list substringFromIndex:1]];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Restore Backup" message:msg preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"Restore" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { [self start]; }]];
@@ -785,9 +851,15 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         if (!imported) RWAlert(self, @"Import Failed", @"Couldn't copy the backup into the backups folder; restoring anyway.");
     }
     NSString *folder = _folder;
-    NSDictionary *manifest = _manifest;
-    NSArray *ids = _chosen.allObjects;
-    BOOL prefs = _doPrefs, sources = _doSources;
+    // only the checked packages' preference files
+    NSMutableDictionary *m = [_manifest mutableCopy];
+    m[@"prefs"] = [self chosenPrefs];
+    NSDictionary *manifest = m;
+    NSMutableArray *ids = [NSMutableArray array];
+    if (!_prefsOnly) for (NSString *i in _chosen) if (!_installed[i]) [ids addObject:i];
+    BOOL prefs = (_prefsOnly || _doPrefs) && [self chosenPrefs].count > 0;
+    BOOL sources = !_prefsOnly && _doSources;
+    BOOL prefsOnly = _prefsOnly;
     RWProgressController *p = [RWProgressController new];
     p.title = @"Restoring";
     NSString *zipName = self.zipPath.lastPathComponent;
@@ -796,7 +868,8 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         RWLog log = [RWCore loggerWritingTo:logPath ui:ui];
         log([NSString stringWithFormat:@"Backup: %@", zipName]);
         NSString *err = nil;
-        BOOL ok = [RWCore restoreFromFolder:folder manifest:manifest packages:ids prefs:prefs sources:sources log:log error:&err];
+        if (prefsOnly) log(@"Preferences only: nothing is installed.");
+        BOOL ok = [RWCore restoreFromFolder:folder manifest:manifest packages:(ids.count ? ids : nil) prefs:prefs sources:sources log:log error:&err];
         [RWCore cleanWorkDir];
         [RWCore loggerWritingTo:logPath ui:nil](ok ? @"\n✓ Done." : [NSString stringWithFormat:@"\n✗ %@", err ?: @"Failed."]);
         finish(ok, err, nil);

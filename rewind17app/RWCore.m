@@ -498,10 +498,9 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
     }
 }
 
-+ (NSArray<NSDictionary *> *)preferenceFilesFor:(NSArray<NSString *> *)ids {
-    NSMutableSet<NSString *> *domains = [NSMutableSet set];
-    for (NSString *ident in ids) {
-        [domains addObject:ident];
+// Preference domains a package uses: its id, its PreferenceBundles' ids and defaults, and plists it ships.
++ (NSSet<NSString *> *)preferenceDomainsOf:(NSString *)ident {
+    NSMutableSet<NSString *> *domains = [NSMutableSet setWithObject:ident];
         for (NSString *file in [self filesOfPackage:ident]) {
             if (![file.pathExtension.lowercaseString isEqualToString:@"plist"]) continue;
             if ([file hasPrefix:@"/Library/PreferenceBundles/"] || [file hasPrefix:@"/Library/PreferenceLoader/Preferences/"]) {
@@ -517,9 +516,20 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
                 [domains addObject:file.lastPathComponent.stringByDeletingPathExtension];
             }
         }
-    }
     for (NSString *d in domains.allObjects)
         if ([d hasPrefix:@"com.apple."] || [d isEqualToString:@"com.apple"] || d.length < 3) [domains removeObject:d];
+
+    return domains;
+}
+
++ (NSArray<NSDictionary *> *)preferenceFilesFor:(NSArray<NSString *> *)ids {
+    NSMutableDictionary<NSString *, NSMutableSet *> *owners = [NSMutableDictionary dictionary];   // domain -> package ids
+    for (NSString *ident in ids)
+        for (NSString *d in [self preferenceDomainsOf:ident]) {
+            if (!owners[d]) owners[d] = [NSMutableSet set];
+            [owners[d] addObject:ident];
+        }
+    NSSet *domains = [NSSet setWithArray:owners.allKeys];
 
     NSMutableArray *out = [NSMutableArray array];
     NSMutableSet *paths = [NSMutableSet set];
@@ -538,7 +548,8 @@ static void RWCollectDefaults(id obj, NSMutableSet *out) {
             NSString *real = path.stringByResolvingSymlinksInPath;
             if ([paths containsObject:real]) continue;
             [paths addObject:real];
-            [out addObject:@{ @"domain": name, @"path": path, @"location": place[0] }];
+            [out addObject:@{ @"domain": name, @"path": path, @"location": place[0],
+                              @"packages": [owners[match].allObjects sortedArrayUsingSelector:@selector(compare:)] }];
         }
     }
     [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"domain"] compare:b[@"domain"]]; }];
@@ -918,7 +929,8 @@ static NSString *RWControlFrom(RWPackage *p) {
             NSData *data = [NSData dataWithContentsOfFile:pf[@"path"]];
             if (data && [data writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES]) {
                 [prefEntries addObject:@{ @"domain": pf[@"domain"], @"location": pf[@"location"],
-                                          @"file": [relDir stringByAppendingPathComponent:name] }];
+                                          @"file": [relDir stringByAppendingPathComponent:name],
+                                          @"packages": pf[@"packages"] ?: @[] }];
             } else {
                 log([NSString stringWithFormat:@"Couldn't read %@", pf[@"path"]]);
             }
@@ -1195,6 +1207,25 @@ static NSDictionary<NSString *, NSString *> *RWBackupProviders(NSDictionary *man
 }
 
 // Can this backup's .deb files be installed on this jailbreak? Old backups without a type count as roothide.
++ (NSArray<NSDictionary *> *)prefsIn:(NSDictionary *)manifest forPackages:(NSSet<NSString *> *)ids {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *pf in manifest[@"prefs"]) {
+        if (![pf isKindOfClass:NSDictionary.class]) continue;
+        NSArray *owners = pf[@"packages"];
+        BOOL hit = NO;
+        if ([owners isKindOfClass:NSArray.class] && owners.count) {
+            for (NSString *o in owners) if ([ids containsObject:o]) { hit = YES; break; }
+        } else {
+            // backups made before 1.3.6 don't say whose file it is: match the domain to the package id
+            NSString *dom = pf[@"domain"];
+            for (NSString *i in ids)
+                if ([dom isEqualToString:i] || [dom hasPrefix:[i stringByAppendingString:@"."]] || [i hasPrefix:[dom stringByAppendingString:@"."]]) { hit = YES; break; }
+        }
+        if (hit) [out addObject:pf];
+    }
+    return out;
+}
+
 + (BOOL)debsFitThisJailbreak:(NSDictionary *)manifest {
     NSString *type = [manifest[@"jailbreak"] isKindOfClass:NSString.class] ? manifest[@"jailbreak"] : @"roothide";
     if ([type isEqualToString:@"unknown"]) type = @"roothide";
@@ -1310,6 +1341,17 @@ static NSDictionary<NSString *, NSString *> *RWBackupProviders(NSDictionary *man
     //    Jailbreak Preferences folder: plain file copy.
     if (prefs && [manifest[@"prefs"] count]) {
         log(@"— Preferences —");
+        // only the files on the manifest's list (the restore screen narrows it to the checked packages);
+        // the unpacked folder is a temporary copy, so the others are simply removed from it
+        NSMutableSet *allowed = [NSMutableSet set];
+        for (NSDictionary *pf in manifest[@"prefs"])
+            if ([pf isKindOfClass:NSDictionary.class] && [pf[@"file"] isKindOfClass:NSString.class]) [allowed addObject:pf[@"file"]];
+        for (NSString *loc in @[@"jbroot", @"real"]) {
+            NSString *rel = [@"prefs" stringByAppendingPathComponent:loc];
+            for (NSString *f in [fm contentsOfDirectoryAtPath:[folder stringByAppendingPathComponent:rel] error:nil])
+                if (![allowed containsObject:[rel stringByAppendingPathComponent:f]])
+                    [fm removeItemAtPath:[[folder stringByAppendingPathComponent:rel] stringByAppendingPathComponent:f] error:nil];
+        }
         NSString *jbDir = [[folder stringByAppendingPathComponent:@"prefs"] stringByAppendingPathComponent:@"jbroot"];
         if ([self jbroot].length && [fm contentsOfDirectoryAtPath:jbDir error:nil].count) {
             int rc = [self runHelper:@[@"prefs", jbDir, @"jbroot"] log:log];

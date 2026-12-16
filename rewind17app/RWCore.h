@@ -3,7 +3,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-#define RW_VERSION @"1.3.5"
+#define RW_VERSION @"1.3.6"
 #define RW_DOMAIN @"com.local.rewind17"
 
 typedef void (^RWLog)(NSString *line);
@@ -89,6 +89,8 @@ typedef void (^RWLog)(NSString *line);
                                  error:(NSString *_Nullable *_Nullable)error;
 // Can this backup's .deb files be installed on this jailbreak (same roothide/rootless type)?
 + (BOOL)debsFitThisJailbreak:(NSDictionary *)manifest;
+// The backup's preference files that belong to these packages.
++ (NSArray<NSDictionary *> *)prefsIn:(NSDictionary *)manifest forPackages:(NSSet<NSString *> *)ids;
 + (nullable NSString *)unpackZip:(NSString *)zipPath error:(NSString *_Nullable *_Nullable)error;
 + (BOOL)restoreFromFolder:(NSString *)folder
                  manifest:(NSDictionary *)manifest
