@@ -45,6 +45,7 @@ static void RWAskUserspaceReboot(UIViewController *vc, NSString *title, NSString
 @interface RWListController : UITableViewController
 @property (nonatomic, strong) NSArray<NSArray<NSString *> *> *rows; // @[title, subtitle]
 @property (nonatomic, copy) NSString *footer;
+@property (nonatomic, copy) void (^onSelect)(UIViewController *list, NSInteger row);   // set: rows get ⓘ and open details
 @end
 
 @implementation RWListController
@@ -56,8 +57,17 @@ static void RWAskUserspaceReboot(UIViewController *vc, NSString *title, NSString
     c.textLabel.text = self.rows[ip.row][0];
     c.detailTextLabel.text = self.rows[ip.row].count > 1 ? self.rows[ip.row][1] : nil;
     c.detailTextLabel.textColor = UIColor.secondaryLabelColor;
-    c.selectionStyle = UITableViewCellSelectionStyleNone;
+    c.detailTextLabel.numberOfLines = 0;
+    c.selectionStyle = self.onSelect ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+    c.accessoryType = self.onSelect ? UITableViewCellAccessoryDetailButton : UITableViewCellAccessoryNone;
     return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if (self.onSelect) self.onSelect(self, ip.row);
+}
+- (void)tableView:(UITableView *)tv accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)ip {
+    if (self.onSelect) self.onSelect(self, ip.row);
 }
 @end
 
@@ -184,7 +194,10 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
         NSSet *needed = [RWCore idsNeededByOthers:inst];
         NSMutableArray *tweaks = [NSMutableArray array], *deps = [NSMutableArray array];
         for (NSString *i in sel) [([RWCore isDependency:inst[i] needed:needed] ? deps : tweaks) addObject:i];
-        for (NSString *i in added) if (![deps containsObject:i]) [deps addObject:i];
+        for (NSString *i in added) {
+            if (inst[i].hasApp) { if (![tweaks containsObject:i]) [tweaks addObject:i]; }   // Airaw, Filza...
+            else if (![deps containsObject:i]) [deps addObject:i];
+        }
         [deps sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
             return [(inst[a].name ?: a) caseInsensitiveCompare:(inst[b].name ?: b)]; }];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -230,6 +243,12 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     }
     return c;
 }
+- (void)openDetails:(RWPackage *)p from:(UIViewController *)list {
+    UITableViewController *d = [NSClassFromString(@"RWPackageDetailController") new];
+    [d setValue:p forKey:@"package"];
+    [d setValue:self.installed forKey:@"installed"];
+    [list.navigationController pushViewController:d animated:YES];
+}
 - (void)toggled:(UISwitch *)sw {
     NSArray *keys = @[@"includeDebs", @"includePrefs", @"includeSources"];
     [RWDefaults() setBool:sw.on forKey:keys[sw.tag]];
@@ -240,12 +259,30 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if (ip.section == 0) {
         RWListController *l = [RWListController new];
         NSArray *ids = ip.row == 0 ? self.selected : _deps;
+        NSDictionary<NSString *, RWPackage *> *inst = self.installed;
         NSMutableArray *rows = [NSMutableArray array];
         for (NSString *i in ids) {
-            RWPackage *p = self.installed[i];
-            [rows addObject:@[p.name ?: i, [NSString stringWithFormat:@"%@ • %@", i, p.version ?: @""]]];
+            RWPackage *p = inst[i];
+            NSString *sub = [NSString stringWithFormat:@"%@ • %@", i, p.version ?: @""];
+            if (ip.row == 1 && p) {
+                // which installed packages need it: "Needed by: Cylinder, Velvet 2"
+                NSMutableArray *names = [NSMutableArray array];
+                for (NSDictionary *n in [RWCore packagesNeeding:p installed:inst]) {
+                    RWPackage *q = n[@"package"];
+                    if (q.name && ![names containsObject:q.name]) [names addObject:q.name];
+                }
+                [names sortUsingSelector:@selector(caseInsensitiveCompare:)];
+                if (names.count) sub = [sub stringByAppendingFormat:@"\nNeeded by: %@", [names componentsJoinedByString:@", "]];
+            }
+            [rows addObject:@[p.name ?: i, sub]];
         }
         l.rows = rows;
+        __weak typeof(self) weakSelf = self;
+        l.onSelect = ^(UIViewController *list, NSInteger row) {
+            RWPackage *p = inst[ids[row]];
+            if (!p || !weakSelf) return;
+            [weakSelf openDetails:p from:list];
+        };
         l.title = ip.row == 0 ? @"Tweaks & Apps" : @"Dependencies";
         if (!rows.count) l.footer = @"None.";
         [self.navigationController pushViewController:l animated:YES];
