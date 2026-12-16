@@ -192,7 +192,7 @@ static BOOL RWIsBaseId(NSString *ident) {
                                        @"rootlesshooks", @"roothide", @"org.coolstar.sileo", @"org.coolstar.sileonightly",
                                        @"sileo", @"xyz.willy.zebra", @"firmware", @"apt", @"dpkg", @"bash", @"coreutils",
                                        @"com.stefanncm.rewind17"]];
-        prefixes = @[@"cy+", @"gsc.", @"com.roothide.", @"roothide-", @"dopamine-", @"libroot", @"ellekit"];
+        prefixes = @[@"cy+", @"gsc.", @"roothide-", @"dopamine-", @"libroot", @"ellekit"];   // not com.roothide.: Patcher etc. are added later
     });
     if ([exact containsObject:ident]) return YES;
     for (NSString *p in prefixes) if ([ident hasPrefix:p]) return YES;
@@ -300,9 +300,10 @@ static BOOL RWIsAppPath(NSString *file) {
         p.fields = f;
         p.autoInstalled = [autos containsObject:ident];
         NSString *prio = [f[@"Priority"] lowercaseString];
-        p.isBase = RWIsBaseId(ident) || [[f[@"Essential"] lowercaseString] isEqualToString:@"yes"] ||
-                   [prio isEqualToString:@"required"] || [prio isEqualToString:@"important"] ||
-                   [p.maintainer rangeOfString:@"Procursus" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        // Part of the jailbreak: what a fresh Dopamine install already has (the default list) and the core
+        // packages. Procursus packages you added later (gawk, plutil, libxar1...) are not: they get backed up.
+        p.isBase = RWIsBaseId(ident) || RWNeverBackUp(p) || [[f[@"Essential"] lowercaseString] isEqualToString:@"yes"] ||
+                   [prio isEqualToString:@"required"];
         if (!p.isBase) {
             for (NSString *file in [self filesOfPackage:ident]) {
                 if (RWIsAppPath(file)) { p.hasApp = YES; p.isTweak = YES; break; }   // Filza, Airaw...
