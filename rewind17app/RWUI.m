@@ -40,6 +40,39 @@ static void RWAskUserspaceReboot(UIViewController *vc, NSString *title, NSString
     [vc presentViewController:a animated:YES completion:nil];
 }
 
+// After a successful restore: a userspace reboot after a short countdown, which Cancel stops.
+static void RWRebootCountdown(UIViewController *vc, NSString *title) {
+    __block int left = 5;
+    NSString *(^text)(void) = ^NSString *{
+        return [NSString stringWithFormat:@"Userspace reboot in %d…\nThe log is saved in Documents/rewind17/Logs.", left];
+    };
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:text() preferredStyle:UIAlertControllerStyleAlert];
+    __block NSTimer *timer = nil;
+    void (^reboot)(void) = ^{
+        [RWCore userspaceRebootWithCompletion:^(int code) {
+            RWAlert(vc, @"Userspace Reboot Failed",
+                    [NSString stringWithFormat:@"The helper couldn't do it (code %d). Open the Dopamine app and use Reboot Userspace instead.", code]);
+        }];
+    };
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+        [timer invalidate]; timer = nil;
+        RWAlert(vc, @"Reboot Cancelled", @"The tweaks and settings load after a userspace reboot. You can do it later from the Dopamine app.");
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Reboot Now" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        [timer invalidate]; timer = nil;
+        reboot();
+    }]];
+    [vc presentViewController:a animated:YES completion:^{
+        timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
+            left--;
+            if (left > 0) { a.message = text(); return; }
+            [t invalidate]; timer = nil;
+            a.message = @"Rebooting…";
+            reboot();
+        }];
+    }];
+}
+
 #pragma mark - Simple list (dependencies, preference files)
 
 @interface RWListController : UITableViewController
@@ -846,7 +879,8 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     if (sources) [parts addObject:@"merge its sources"];
     if (prefs) [parts addObject:[NSString stringWithFormat:@"overwrite %lu preference file(s)", (unsigned long)[self chosenPrefs].count]];
     NSString *list = parts.count > 1 ? [[[parts subarrayWithRange:NSMakeRange(0, parts.count - 1)] componentsJoinedByString:@", "] stringByAppendingFormat:@" and %@", parts.lastObject] : parts.firstObject;
-    NSString *msg = [NSString stringWithFormat:@"%@%@ from this backup?", [[list substringToIndex:1] uppercaseString], [list substringFromIndex:1]];
+    NSString *msg = [NSString stringWithFormat:@"%@%@ from this backup?\n\nWhen the restore finishes successfully, your device does a userspace reboot (5 second countdown, which you can cancel). Close Sileo first.",
+                     [[list substringToIndex:1] uppercaseString], [list substringFromIndex:1]];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Restore Backup" message:msg preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [a addAction:[UIAlertAction actionWithTitle:@"Restore" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { [self start]; }]];
@@ -885,9 +919,9 @@ typedef void (^RWWork)(RWLog log, RWFinish finish);
     };
     p.onFinish = ^(RWProgressController *vc, BOOL ok, NSString *message, NSString *path) {
         vc.title = ok ? @"Restored" : @"Restored with Problems";
-        RWAskUserspaceReboot(vc, ok ? @"Restore Complete" : @"Restore Finished with Problems",
-                             ok ? @"Do a userspace reboot now so the tweaks and settings load?"
-                                : [NSString stringWithFormat:@"%@\n\nDo a userspace reboot anyway?", message ?: @""]);
+        if (ok) RWRebootCountdown(vc, @"Restore Complete");
+        else RWAskUserspaceReboot(vc, @"Restore Finished with Problems",
+                                  [NSString stringWithFormat:@"%@\n\nNo automatic reboot, so you can read the log first. Do a userspace reboot anyway?", message ?: @""]);
     };
     _folder = nil; // the work folder is cleaned after the restore
     [self.navigationController pushViewController:p animated:YES];
