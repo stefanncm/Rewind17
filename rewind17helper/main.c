@@ -458,6 +458,124 @@ static int install_rounds(const char *aptget, const char **opts, size_t no, cons
     return rc;
 }
 
+
+// ---------- respring guard ----------
+// Some packages restart SpringBoard in their install scripts (sbreload, killall SpringBoard...).
+// During a restore that would cut it short, so for the install the scripts find small stand-ins
+// first in PATH: a respring request is noted and skipped, every other use goes to the real tool.
+// The stand-ins live in a fresh root-only folder in jbroot/var/tmp and are removed afterwards.
+static char gShimDir[PATH_MAX] = "";
+static char gNotes[PATH_MAX] = "";
+
+static int write_script(const char *dir, const char *name, const char *body) {
+    char path[PATH_MAX], sh[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    jb(sh, sizeof(sh), "/bin/sh");
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0700);
+    if (fd < 0) return -1;
+    char head[PATH_MAX * 2 + 512];
+    snprintf(head, sizeof(head),
+             "#!%s\n"
+             "note() { echo \"${DPKG_MAINTSCRIPT_PACKAGE:-a package}: $*\" >> '%s' 2>/dev/null;"
+             " echo \"(Rewind17: respring skipped until the restore has finished)\" >&2; }\n",
+             sh, gNotes);
+    int ok = write(fd, head, strlen(head)) > 0 && write(fd, body, strlen(body)) > 0;
+    fchmod(fd, 0700);
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+static void guard_start(void) {
+    char dir[PATH_MAX], tmp[PATH_MAX], sh[PATH_MAX];
+    jb(tmp, sizeof(tmp), "/var/tmp");
+    jb(sh, sizeof(sh), "/bin/sh");
+    if (access(sh, X_OK) != 0) return;
+    mkdirs(tmp, 01777);
+    snprintf(dir, sizeof(dir), "%s/rewind17-guard-XXXXXX", tmp);
+    if (!mkdtemp(dir)) return;
+    chmod(dir, 0700);
+    snprintf(gNotes, sizeof(gNotes), "%s/requests.txt", dir);
+
+    char killall[PATH_MAX], launchctl[PATH_MAX], uicache[PATH_MAX], body[PATH_MAX * 2];
+    jb(killall, sizeof(killall), "/usr/bin/killall");
+    jb(launchctl, sizeof(launchctl), "/usr/bin/launchctl");
+    if (access(launchctl, X_OK) != 0) jb(launchctl, sizeof(launchctl), "/bin/launchctl");
+    jb(uicache, sizeof(uicache), "/usr/bin/uicache");
+    int bad = 0;
+    bad |= write_script(dir, "sbreload", "note sbreload \"$@\"\nexit 0\n");
+    bad |= write_script(dir, "ldrestart", "note ldrestart \"$@\"\nexit 0\n");
+    snprintf(body, sizeof(body),
+             "[ \"$1\" = --rewind17-selftest ] && exit 42\n"
+             "case \"$*\" in *SpringBoard*|*backboardd*) note killall \"$@\"; exit 0;; esac\n"
+             "exec '%s' \"$@\"\n", killall);
+    bad |= write_script(dir, "killall", body);
+    snprintf(body, sizeof(body),
+             "case \"$*\" in *reboot*|*SpringBoard*|*backboardd*) note launchctl \"$@\"; exit 0;; esac\n"
+             "exec '%s' \"$@\"\n", launchctl);
+    bad |= write_script(dir, "launchctl", body);
+    snprintf(body, sizeof(body),
+             "dropped=\n"
+             "for a do shift; case \"$a\" in -r|--respring) dropped=1; continue;; esac; set -- \"$@\" \"$a\"; done\n"
+             "[ -n \"$dropped\" ] && note uicache --respring\n"
+             "exec '%s' \"$@\"\n", uicache);
+    bad |= write_script(dir, "uicache", body);
+
+    // only use them if they really run here
+    char test[PATH_MAX];
+    snprintf(test, sizeof(test), "%s/killall", dir);
+    char *argv[] = { "killall", "--rewind17-selftest", NULL };
+    if (bad || run(test, argv) != 42) {
+        printf("(Respring guard not available here; install scripts may restart SpringBoard.)\n");
+        rm_rf(dir);
+        gNotes[0] = 0;
+        return;
+    }
+    snprintf(gShimDir, sizeof(gShimDir), "%s", dir);
+    static char guarded[16384];
+    snprintf(guarded, sizeof(guarded), "PATH=%s:%s", gShimDir, gEnv[0] + 5);
+    gEnv[0] = guarded;
+}
+
+// After the install: say which packages asked for a respring, then remove the stand-ins.
+static void guard_end(char **label, size_t items) {
+    if (gShimDir[0]) {
+        FILE *f = fopen(gNotes, "r");
+        char line[1024];
+        int n = 0;
+        if (f) {
+            while (fgets(line, sizeof(line), f)) {
+                if (!n++) printf("Respring requests skipped during the restore:\n");
+                printf("  %s", line);
+            }
+            fclose(f);
+        }
+        rm_rf(gShimDir);
+        gShimDir[0] = 0;
+    }
+    // packages whose install script restarts SpringBoard by a full path (not caught above)
+    char found[4096] = "";
+    const char *exts[] = { ".postinst", ".extrainst_", ":iphoneos-arm64e.postinst", ":iphoneos-arm64.postinst" };
+    for (size_t k = 0; k < items; k++) {
+        if (!label[k]) continue;
+        for (size_t e = 0; e < sizeof(exts) / sizeof(*exts); e++) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/var/lib/dpkg/info/%s%s", gRoot, label[k], exts[e]);
+            FILE *f = fopen(path, "r");
+            if (!f) continue;
+            char buf[65536];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[n] = 0;
+            if ((strstr(buf, "/sbreload") || strstr(buf, "/killall") || strstr(buf, "/ldrestart")) &&
+                (strstr(buf, "SpringBoard") || strstr(buf, "backboardd") || strstr(buf, "sbreload") || strstr(buf, "ldrestart"))) {
+                if (strlen(found) + strlen(label[k]) + 3 < sizeof(found)) { if (found[0]) strcat(found, ", "); strcat(found, label[k]); }
+                break;
+            }
+        }
+    }
+    if (found[0]) printf("These packages' install scripts can restart SpringBoard on their own: %s\n", found);
+}
+
 static int cmd_install(const char *workdir) {
     if (!valid_work_dir(workdir)) { fprintf(stderr, "bad arguments\n"); return 2; }
     char listPath[PATH_MAX];
@@ -542,6 +660,7 @@ static int cmd_install(const char *workdir) {
 
     // 1. everything in one apt run; apt orders them by their dependencies. When apt names packages
     //    it can't install, those are dropped and the rest goes in together again.
+    guard_start();
     int rc = install_rounds(aptget, opts, no, listsOpt, item, label, items, active, reason, &badRetries, argv);
     if (rc == 0) for (size_t i = 0; i < items; i++) active[i] = 0;
 
@@ -592,6 +711,7 @@ static int cmd_install(const char *workdir) {
         failed++;
         if (strlen(failedList) + strlen(label[k]) + 3 < items * 256) { if (failedList[0]) strcat(failedList, ", "); strcat(failedList, label[k]); }
     }
+    guard_end(label, items);
     printf("== Installed %zu of %zu package(s) ==\n", items - failed, items);
     if (failed) printf("Not installed (%zu): %s\n", failed, failedList);
     return failed ? 7 : 0;
